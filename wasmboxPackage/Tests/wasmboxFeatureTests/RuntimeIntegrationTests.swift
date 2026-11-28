@@ -4,7 +4,7 @@ import Testing
 
 @testable import wasmboxFeature
 
-/// Runs only where the Wasmtime C API is installed (see README "Runtime setup").
+/// Runs only where the Wasmtime C API is installed (see README "Test Structure").
 @Suite(.enabled(if: RuntimeIntegration.wasmtimeInstalled))
 struct WasmtimeIntegrationTests {
   private let adapter = WasmtimeRuntimeAdapter()
@@ -45,6 +45,16 @@ struct WasmtimeIntegrationTests {
   @Test func reportsGuestExitCode() async throws {
     let result = try await runFixture(["exit", "7"])
     #expect(result.exitCode == 7)
+  }
+
+  @Test func keepsExitCodeForEveryInspectAfterFinish() async throws {
+    let (process, _) = try await startFixture(["exit", "5"])
+    try await RuntimeIntegration.waitUntil {
+      try await adapter.inspect(runtimeName: process.runtimeName).state == .stopped
+    }
+    let again = try await adapter.inspect(runtimeName: process.runtimeName)
+    #expect(again.state == .stopped)
+    #expect(again.exitCode == 5)
   }
 
   @Test func preopenReadOnlyAllowsReadsAndRejectsWrites() async throws {
@@ -108,7 +118,7 @@ struct WasmtimeIntegrationTests {
   ) async throws -> (exitCode: Int32?, logs: RuntimeLogs) {
     let (process, _) = try await startFixture(
       arguments, environment: environment, preopens: preopens)
-    var inspection = try await adapter.inspect(runtimeName: process.runtimeName)
+    var inspection = RuntimeInspection(runtimeName: process.runtimeName, state: .running)
     try await RuntimeIntegration.waitUntil {
       inspection = try await adapter.inspect(runtimeName: process.runtimeName)
       return inspection.state == .stopped
@@ -117,24 +127,23 @@ struct WasmtimeIntegrationTests {
   }
 }
 
-/// Runs only where Apple `container` is installed and the host supports virtualization.
-/// `container system start` must already have been run.
-@Suite(.enabled(if: RuntimeIntegration.containerUsable), .serialized)
+/// Runs only where Apple `container` is available (installed, `container system start` done)
+/// and the host supports virtualization.
+@Suite(
+  .enabled {
+    guard RuntimeIntegration.virtualizationSupported,
+      case .available = await AppleContainerRuntimeAdapter().checkAvailability()
+    else { return false }
+    return true
+  }, .serialized)
 struct AppleContainerIntegrationTests {
   private let adapter = AppleContainerRuntimeAdapter()
   private let image = "docker.io/library/alpine:3.20"
 
-  @Test func reportsAvailableVersion() async {
-    guard case .available = await adapter.checkAvailability() else {
-      Issue.record("Apple container should be available")
-      return
-    }
-  }
-
   @Test func onceRunExitsAndKeepsLogs() async throws {
     let process = try await start(arguments: ["sh", "-c", "echo hello; exit 4"])
     defer { RuntimeIntegration.deleteContainer(process.runtimeName) }
-    var inspection = try await adapter.inspect(runtimeName: process.runtimeName)
+    var inspection = RuntimeInspection(runtimeName: process.runtimeName, state: .running)
     try await RuntimeIntegration.waitUntil(timeout: 120) {
       inspection = try await adapter.inspect(runtimeName: process.runtimeName)
       return inspection.state == .stopped
@@ -174,11 +183,7 @@ enum RuntimeIntegration {
     }
   }
 
-  static var containerUsable: Bool {
-    guard
-      FileManager.default.isExecutableFile(
-        atPath: AppleContainerRuntimeAdapter.defaultExecutableURL.path)
-    else { return false }
+  static var virtualizationSupported: Bool {
     var supported: Int32 = 0
     var size = MemoryLayout<Int32>.size
     return sysctlbyname("kern.hv_support", &supported, &size, nil, 0) == 0 && supported == 1

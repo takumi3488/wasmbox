@@ -87,7 +87,7 @@ targets: [
 
 ### Test Structure
 - **Unit Tests**: `wasmboxPackage/Tests/wasmboxFeatureTests/` (Swift Testing framework)
-- **Runtime Integration Tests**: `RuntimeIntegrationTests.swift` in the same target runs the real Wasmtime C API and Apple `container`; each suite skips when its runtime is missing (Container also needs hardware virtualization). Rebuild the WASI fixture with `cargo build --release --target wasm32-wasip1` in `Tests/wasmboxFeatureTests/Fixtures/wasi-fixture` and copy `target/wasm32-wasip1/release/wasi-fixture.wasm` to `Fixtures/`
+- **Runtime Integration Tests**: `RuntimeIntegrationTests.swift` in the same target runs the real Wasmtime C API and Apple `container`; each suite skips when its runtime is unavailable (Container also needs hardware virtualization and `container system start`). Rebuild the WASI fixture with `rustup target add wasm32-wasip1` and `cargo build --release --target wasm32-wasip1` in `Tests/wasmboxFeatureTests/Fixtures/wasi-fixture`, then copy `target/wasm32-wasip1/release/wasi-fixture.wasm` to `Fixtures/`
 - **UI Tests**: `wasmboxUITests/` (XCUITest framework)
 - **Test Plan**: `wasmbox.xctestplan` coordinates all tests
 
