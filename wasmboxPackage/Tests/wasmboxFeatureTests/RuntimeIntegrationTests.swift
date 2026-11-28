@@ -96,6 +96,15 @@ struct WasmtimeIntegrationTests {
     #expect(try await adapter.listManagedProcesses().isEmpty)
   }
 
+  @Test func stopReleasesRunThatAlreadyFinished() async throws {
+    let (process, _) = try await startFixture(["exit", "5"])
+    try await RuntimeIntegration.waitUntil {
+      try await adapter.inspect(runtimeName: process.runtimeName).state == .stopped
+    }
+    try await adapter.stop(process, policy: StopPolicy(timeout: 1))
+    #expect(try await adapter.inspect(runtimeName: process.runtimeName).exitCode == nil)
+  }
+
   @Test func recoveryFinishesRunLostWithEarlierAppSession() async throws {
     let module = try Self.fixtureURL()
     let store = InMemoryStore()
