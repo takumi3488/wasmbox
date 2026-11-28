@@ -30,7 +30,9 @@ let package = Package(
       name: "wasmboxFeatureTests",
       dependencies: [
         "wasmboxFeature"
-      ]
+      ],
+      exclude: ["Fixtures/wasi-fixture"],
+      resources: [.copy("Fixtures/wasi-fixture.wasm")]
     ),
   ]
 )

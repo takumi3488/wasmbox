@@ -26,6 +26,19 @@ jobs:
       - name: Install XcodeBuildMCP
         run: npm install --global --no-audit --no-fund xcodebuildmcp@2.7.0
 
+      # Real-runtime Wasm integration tests skip unless libwasmtime is installed.
+      - name: Install Wasmtime C API
+        env:
+          WASMTIME_VERSION: v51.0.0
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="wasmtime-${WASMTIME_VERSION}-aarch64-macos-c-api"
+          gh release download "$WASMTIME_VERSION" --repo bytecodealliance/wasmtime \
+            --pattern "${asset}.tar.xz" --dir "$RUNNER_TEMP"
+          tar -xf "$RUNNER_TEMP/${asset}.tar.xz" -C "$RUNNER_TEMP"
+          sudo mkdir -p /usr/local/lib
+          sudo cp "$RUNNER_TEMP/${asset}/lib/libwasmtime.dylib" /usr/local/lib/
+
       - name: Check Swift formatting
         run: >-
           swift format lint --strict --recursive

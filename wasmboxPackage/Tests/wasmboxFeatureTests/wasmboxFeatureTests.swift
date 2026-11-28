@@ -712,8 +712,8 @@ struct WasmboxFeatureTests {
     #expect(updated.draftRevision.pinnedArtifactID == String(repeating: "a", count: 64))
   }
 
-  // The shim keeps one process-wide libwasmtime; once a test loads it, every adapter sees it.
-  @Test(.disabled(if: homebrewWasmtimeInstalled))
+  // The shim keeps one process-wide libwasmtime; once integration tests load it, every adapter sees it.
+  @Test(.disabled(if: RuntimeIntegration.wasmtimeInstalled))
   func wasmtimeReportsUnavailableWhenConfiguredLibraryIsMissing() async {
     let adapter = WasmtimeRuntimeAdapter(libraryNames: ["/definitely/missing/libwasmtime.dylib"])
     let availability = await adapter.checkAvailability()
