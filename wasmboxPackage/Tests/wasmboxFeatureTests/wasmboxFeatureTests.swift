@@ -774,6 +774,29 @@ struct WasmboxFeatureTests {
 
     #expect(await adapter.checkHealth(.command(["/bin/check"]), process: process))
   }
+  @Test func containerStopMapsPolicyToStopAndKillCommands() async throws {
+    let executable = FileManager.default.temporaryDirectory.appendingPathComponent(
+      UUID().uuidString)
+    try Data(
+      """
+      #!/bin/sh
+      case "$*" in
+        "stop --signal SIGINT --time 3 workload-name") exit 0 ;;
+        "kill --signal KILL workload-name") exit 0 ;;
+        *) exit 1 ;;
+      esac
+      """.utf8
+    )
+    .write(to: executable)
+    try FileManager.default.setAttributes(
+      [.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    let adapter = AppleContainerRuntimeAdapter(executableURL: executable)
+    let process = RuntimeProcess(id: "id", runtimeName: "workload-name")
+
+    // A fractional timeout rounds up so the container gets at least the configured grace period.
+    try await adapter.stop(process, policy: StopPolicy(signal: .sigint, timeout: 2.5))
+    try await adapter.forceStop(process)
+  }
   @Test func quitFallsBackToForceStopAndPersistsTermination() async throws {
     let store = InMemoryStore()
     let runtime = MockRuntimeAdapter(stopError: .timeout("graceful stop timed out"))
@@ -790,6 +813,86 @@ struct WasmboxFeatureTests {
     #expect(saved.state == .terminated)
     #expect(saved.terminationReason == .terminatedByAppQuit)
     #expect(await runtime.stoppedProcesses.count == 1)
+  }
+  @Test func stopUsesWorkloadSignalAndTimeoutBeforeKill() async throws {
+    let runtime = MockRuntimeAdapter()
+    let service = WorkloadService(
+      runtime: runtime,
+      resolver: InMemoryArtifactResolver(artifacts: ["/tmp/example.wasm": artifact()]))
+    var revision = try wasmRevision(mode: .alwaysOn)
+    revision.stopPolicy = StopPolicy(signal: .sigint, timeout: 3)
+    let workload = try await service.createWorkload(name: "stop-policy", revision: revision)
+    _ = try await service.startWorkload(id: workload.id)
+
+    try await service.stopWorkload(id: workload.id)
+
+    #expect(await runtime.stopPolicies == [StopPolicy(signal: .sigint, timeout: 3)])
+    #expect(await runtime.forceStoppedProcesses.isEmpty)
+  }
+  @Test func stopKillsAfterGracefulStopTimesOut() async throws {
+    let runtime = MockRuntimeAdapter(stopError: .timeout("graceful stop timed out"))
+    let service = WorkloadService(
+      runtime: runtime,
+      resolver: InMemoryArtifactResolver(artifacts: ["/tmp/example.wasm": artifact()]))
+    let workload = try await service.createWorkload(
+      name: "stop-kill", revision: wasmRevision(mode: .alwaysOn))
+    let run = try await service.startWorkload(id: workload.id)
+
+    try await service.stopWorkload(id: workload.id)
+
+    #expect(await runtime.forceStoppedProcesses.count == 1)
+    let saved = try #require(await service.runs(workloadID: workload.id).first { $0.id == run.id })
+    #expect(saved.state == .terminated)
+    #expect(saved.terminationReason == .stoppedByUser)
+  }
+  @Test func deleteKeepsWorkloadWhenKillFails() async throws {
+    let runtime = MockRuntimeAdapter(
+      stopError: .timeout("graceful stop timed out"), forceStopError: .timeout("kill failed"))
+    let service = WorkloadService(
+      runtime: runtime,
+      resolver: InMemoryArtifactResolver(artifacts: ["/tmp/example.wasm": artifact()]))
+    let workload = try await service.createWorkload(
+      name: "stuck", revision: wasmRevision(mode: .alwaysOn))
+    _ = try await service.startWorkload(id: workload.id)
+
+    await #expect(throws: WorkloadServiceError.self) {
+      try await service.deleteWorkload(id: workload.id)
+    }
+    #expect(try await service.workload(id: workload.id) != nil)
+  }
+  @Test func rollingUpdateKillsOldProcessWhenGracefulStopTimesOut() async throws {
+    let runtime = MockRuntimeAdapter(stopError: .timeout("graceful stop timed out"))
+    let resolver = InMemoryArtifactResolver(artifacts: ["/tmp/example.wasm": artifact()])
+    let revision = try wasmRevision(mode: .alwaysOn, ports: [PortMapping(guestPort: 8080)])
+    let service = WorkloadService(runtime: runtime, resolver: resolver)
+    let workload = try await service.createWorkload(name: "rolling-kill", revision: revision)
+    _ = try await service.startWorkload(id: workload.id)
+    var draft = revision
+    draft.arguments = ["v2"]
+    _ = try await service.saveDraft(workloadID: workload.id, revision: draft)
+
+    _ = try await service.applyDraft(workloadID: workload.id, strategy: .rollingUpdate)
+
+    let old = try #require(await runtime.startedProcesses.first)
+    #expect((await runtime.forceStoppedProcesses).map(\.id) == [old.id])
+  }
+  @Test func stoppingOrphanTriesGracefulStopFirst() async throws {
+    let runtime = MockRuntimeAdapter()
+    let service = WorkloadService(
+      runtime: runtime,
+      resolver: InMemoryArtifactResolver(artifacts: ["/tmp/example.wasm": artifact()]))
+    var revision = try wasmRevision()
+    revision.stopPolicy = StopPolicy(signal: .sigquit, timeout: 2)
+    let workload = try await service.createWorkload(name: "orphan-stop", revision: revision)
+    let orphan = Run(workloadID: workload.id, trigger: .manual, resolvedSource: "/tmp/example.wasm")
+    _ = try await runtime.start(
+      run: orphan, revision: revision, artifact: artifact(), environment: [:])
+    await service.recoverRuntimeState()
+
+    try await service.stopOrphan(workloadID: workload.id, runtimeName: orphan.runtimeName)
+
+    #expect(await runtime.stopPolicies == [StopPolicy(signal: .sigquit, timeout: 2)])
+    #expect(await runtime.forceStoppedProcesses.isEmpty)
   }
   @Test func unusedSecretsAreDeletedOnlyAfterActiveReferenceIsRemoved() async throws {
     let store = InMemoryStore()

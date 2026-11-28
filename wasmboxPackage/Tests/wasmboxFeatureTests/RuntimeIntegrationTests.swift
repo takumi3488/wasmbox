@@ -105,6 +105,30 @@ struct WasmtimeIntegrationTests {
     #expect(try await adapter.inspect(runtimeName: process.runtimeName).exitCode == nil)
   }
 
+  @Test func stopWorkloadInterruptsGuestWithinStopTimeout() async throws {
+    let module = try Self.fixtureURL()
+    let artifact = ResolvedArtifact(
+      id: "wasi-fixture", source: module.path, contentHash: "wasi-fixture",
+      localPath: module.path)
+    let service = WorkloadService(
+      runtime: adapter, resolver: InMemoryArtifactResolver(artifacts: [module.path: artifact]))
+    let workload = try await service.createWorkload(
+      name: "spin",
+      revision: WorkloadRevision(
+        spec: .wasm(WasmSpec(source: .localPath(module.path))), executionMode: .alwaysOn,
+        arguments: ["spin"], stopPolicy: StopPolicy(signal: .sigint, timeout: 2)))
+    let run = try await service.startWorkload(id: workload.id)
+    #expect(run.state == .running)
+
+    try await service.stopWorkload(id: workload.id)
+
+    let stopped = try #require(
+      try await service.runs(workloadID: workload.id).first { $0.id == run.id })
+    #expect(stopped.state == .terminated)
+    #expect(stopped.terminationReason == .stoppedByUser)
+    #expect(try await adapter.listManagedProcesses().isEmpty)
+  }
+
   @Test func recoveryFinishesRunLostWithEarlierAppSession() async throws {
     let module = try Self.fixtureURL()
     let store = InMemoryStore()

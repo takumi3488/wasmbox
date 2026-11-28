@@ -548,7 +548,8 @@ public actor WorkloadService {
     guard let process = orphanedProcessesByWorkload[workloadID]?[runtimeName] else {
       throw RuntimeError.notFound(runtimeName)
     }
-    try await runtime(for: workload.kind).forceStop(process)
+    try await stopEscalating(
+      process, adapter: runtime(for: workload.kind), policy: workload.activeRevision.stopPolicy)
     await portAllocator.release(process.hostPorts)
     orphanedProcessesByWorkload[workloadID]?.removeValue(forKey: runtimeName)
   }
@@ -671,7 +672,8 @@ public actor WorkloadService {
       return run
     } catch {
       if let startedProcess {
-        try? await adapter.stop(startedProcess, policy: workload.activeRevision.stopPolicy)
+        try? await stopEscalating(
+          startedProcess, adapter: adapter, policy: workload.activeRevision.stopPolicy)
       }
       if let assignedRevision {
         await portAllocator.release(assignedRevision.ports.compactMap(\.hostPort))
@@ -1492,11 +1494,8 @@ public actor WorkloadService {
     do {
       await captureLogs(
         workload: workload, runID: selectedRunID, process: process, adapter: adapter)
-      do {
-        try await adapter.stop(process, policy: workload.activeRevision.stopPolicy)
-      } catch {
-        try await adapter.forceStop(process)
-      }
+      try await stopEscalating(
+        process, adapter: adapter, policy: workload.activeRevision.stopPolicy)
       await captureLogs(
         workload: workload, runID: selectedRunID, process: process, adapter: adapter)
       try run.finish(exitCode: nil, terminationReason: reason)
@@ -1514,6 +1513,17 @@ public actor WorkloadService {
         try? await store.saveRun(run)
       }
       throw error
+    }
+  }
+
+  /// SPEC §11.3: the workload's stop signal and timeout first, then SIGKILL.
+  private func stopEscalating(
+    _ process: RuntimeProcess, adapter: any RuntimeAdapter, policy: StopPolicy
+  ) async throws {
+    do {
+      try await adapter.stop(process, policy: policy)
+    } catch {
+      try await adapter.forceStop(process)
     }
   }
 
@@ -1632,7 +1642,8 @@ public actor WorkloadService {
         try await waitForHealthy(
           workloadID: workload.id, check: healthCheck, process: started, adapter: adapter)
       }
-      try await oldAdapter.stop(oldProcess, policy: workload.activeRevision.stopPolicy)
+      try await stopEscalating(
+        oldProcess, adapter: oldAdapter, policy: workload.activeRevision.stopPolicy)
       run.attach(
         processID: started.id,
         hostPorts: started.hostPorts,
@@ -1658,7 +1669,8 @@ public actor WorkloadService {
       updateFailures.remove(workload.id)
     } catch {
       if let newProcess {
-        try? await adapter.stop(newProcess, policy: workload.activeRevision.stopPolicy)
+        try? await stopEscalating(
+          newProcess, adapter: adapter, policy: workload.activeRevision.stopPolicy)
       }
       if let assignedRevision {
         await portAllocator.release(assignedRevision.ports.compactMap(\.hostPort))

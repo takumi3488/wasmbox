@@ -214,6 +214,9 @@ public actor MockRuntimeAdapter: RuntimeAdapter {
   public private(set) var startedProcesses: [RuntimeProcess] = []
   public private(set) var stoppedProcesses: [RuntimeProcess] = []
   public private(set) var updatedProcesses: [RuntimeProcess] = []
+  /// Policy of every graceful stop request, including ones that fail.
+  public private(set) var stopPolicies: [StopPolicy] = []
+  public private(set) var forceStoppedProcesses: [RuntimeProcess] = []
   public private(set) var inspectCount = 0
   private var states: [String: RuntimeInspection]
   private var logsByProcess: [String: RuntimeLogs]
@@ -259,6 +262,7 @@ public actor MockRuntimeAdapter: RuntimeAdapter {
   }
 
   public func stop(_ process: RuntimeProcess, policy: StopPolicy) async throws {
+    stopPolicies.append(policy)
     if let stopError { throw stopError }
     stoppedProcesses.append(process)
     states[process.runtimeName] = RuntimeInspection(
@@ -300,6 +304,7 @@ public actor MockRuntimeAdapter: RuntimeAdapter {
   public func forceStop(_ process: RuntimeProcess) async throws {
     if let forceStopError { throw forceStopError }
     stoppedProcesses.append(process)
+    forceStoppedProcesses.append(process)
     states[process.runtimeName] = RuntimeInspection(
       runtimeName: process.runtimeName, state: .stopped, exitCode: 137)
   }
@@ -417,13 +422,15 @@ public actor AppleContainerRuntimeAdapter: RuntimeAdapter {
     } catch { throw RuntimeError.unknown(error.localizedDescription) }
   }
 
+  /// `container stop` sends the signal, waits `--time` seconds, then kills (SPEC §11.3).
   public func stop(_ process: RuntimeProcess, policy: StopPolicy) async throws {
+    let seconds = Int(max(0, policy.timeout).rounded(.up))
     do {
       _ = try await runProcess(
         arguments: [
-          "stop", "--signal", policy.signal.rawValue, "--time", String(Int(policy.timeout)),
+          "stop", "--signal", policy.signal.rawValue, "--time", String(seconds),
           process.runtimeName,
-        ], timeout: max(1, policy.timeout + 5))
+        ], timeout: TimeInterval(seconds + 5))
       processes.removeValue(forKey: process.runtimeName)
     } catch { throw RuntimeError.timeout(error.localizedDescription) }
   }
@@ -798,6 +805,9 @@ public actor WasmtimeRuntimeAdapter: RuntimeAdapter {
     return process
   }
 
+  /// Wasm has no signals: every stop signal maps to an epoch interruption, which traps the guest at
+  /// its next Wasm instruction; `policy.timeout` bounds the wait. A guest blocked in a WASI host
+  /// call (for example `sleep`) stops only once that call returns.
   public func stop(_ process: RuntimeProcess, policy: StopPolicy) async throws {
     var message = [CChar](repeating: 0, count: 1024)
     let milliseconds = UInt32(clamping: Int(max(0, policy.timeout) * 1_000))
