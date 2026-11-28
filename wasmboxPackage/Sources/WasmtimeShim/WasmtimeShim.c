@@ -710,12 +710,15 @@ int wasmbox_wasmtime_stop(
 
   pthread_mutex_lock(&runs_mutex);
   bool stopped = run->state == WASMBOX_WASMTIME_STOPPED;
+  bool join = stopped && run->thread_started;
+  if (join) run->thread_started = false;
+  pthread_t thread = run->thread;
   pthread_mutex_unlock(&runs_mutex);
   if (!stopped) {
     set_message(message, message_capacity, "Wasmtime instance did not stop before timeout");
     return 0;
   }
-  if (run->thread_started) pthread_join(run->thread, NULL);
+  if (join) pthread_join(thread, NULL);
   pthread_mutex_lock(&runs_mutex);
   remove_run_locked(run);
   pthread_mutex_unlock(&runs_mutex);
@@ -746,14 +749,13 @@ int wasmbox_wasmtime_inspect(
   *state = run->state;
   *exit_code = run->exit_code;
   set_message(message, message_capacity, run->message);
-  bool finished = run->state == WASMBOX_WASMTIME_STOPPED;
+  /* Join the finished worker once, but keep the record: every later inspect
+   * must still report the exit code. stop() frees it.
+   * shortcut: a finished run that is never stopped stays in memory (~1 KB) until quit. */
+  bool join = run->state == WASMBOX_WASMTIME_STOPPED && run->thread_started;
+  if (join) run->thread_started = false;
+  pthread_t thread = run->thread;
   pthread_mutex_unlock(&runs_mutex);
-  if (finished && run->thread_started) {
-    pthread_join(run->thread, NULL);
-    pthread_mutex_lock(&runs_mutex);
-    if (find_run_locked(runtime_name) == run) remove_run_locked(run);
-    pthread_mutex_unlock(&runs_mutex);
-    free_run(run);
-  }
+  if (join) pthread_join(thread, NULL);
   return 1;
 }
