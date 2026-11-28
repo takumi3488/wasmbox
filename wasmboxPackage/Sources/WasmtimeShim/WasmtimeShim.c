@@ -37,9 +37,11 @@ typedef struct {
   size_t private_data;
 } wasmtime_instance_t;
 
+/* Wasmtime's union also holds table/memory/global/tag handles; the largest is
+ * 24 bytes, so the whole wasmtime_extern_t is 32 bytes. */
 typedef union {
   wasmtime_func_t func;
-  unsigned char opaque[16];
+  unsigned char opaque[24];
 } wasmtime_extern_union_t;
 
 typedef struct {
@@ -70,8 +72,10 @@ typedef bool (*fn_wasi_config_set_env)(
     wasi_config_t *, size_t, const char **, const char **);
 typedef bool (*fn_wasi_config_set_stdout_file)(wasi_config_t *, const char *);
 typedef bool (*fn_wasi_config_set_stderr_file)(wasi_config_t *, const char *);
+/* Wasmtime 48+ signature: a single mutability flag replaced the permission
+ * bitmasks. */
 typedef bool (*fn_wasi_config_preopen_dir)(
-    wasi_config_t *, const char *, const char *, size_t, size_t);
+    wasi_config_t *, const char *, const char *, bool);
 typedef wasmtime_error_t *(*fn_wasmtime_context_set_wasi)(
     wasmtime_context_t *, wasi_config_t *);
 typedef wasmtime_linker_t *(*fn_wasmtime_linker_new)(wasm_engine_t *);
@@ -462,18 +466,11 @@ static void *run_module(void *context) {
     goto done;
   }
   for (size_t index = 0; index < run->preopen_count; index++) {
-    size_t directory_permissions = 1;
-    size_t file_permissions = 1;
-    if (!run->preopen_read_only[index]) {
-      directory_permissions |= 2;
-      file_permissions |= 2;
-    }
     if (!loaded_api->wasi_config_preopen_dir(
             wasi,
             run->preopen_host_paths[index],
             run->preopen_guest_paths[index],
-            directory_permissions,
-            file_permissions)) {
+            !run->preopen_read_only[index])) {
       snprintf(failure, sizeof(failure), "WASI preopen could not be configured: %s",
                run->preopen_host_paths[index]);
       goto done;
