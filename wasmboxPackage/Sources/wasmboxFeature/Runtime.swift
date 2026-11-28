@@ -939,7 +939,8 @@ public struct DefaultHealthProbe: HealthProbe {
         connection.stateUpdateHandler = { state in
           switch state {
           case .ready: completion.finish(true)
-          case .failed, .cancelled: completion.finish(false)
+          // `.waiting` means refused or unreachable; NWConnection would retry until the timeout.
+          case .failed, .cancelled, .waiting: completion.finish(false)
           default: break
           }
         }

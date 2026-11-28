@@ -1222,7 +1222,12 @@ public struct HealthTracker: Sendable {
   public mutating func record(success: Bool, check: HealthCheck, at date: Date = Date())
     -> HealthStatus
   {
-    if let startedAt, date.timeIntervalSince(startedAt) < check.startPeriod {
+    // SPEC §10.4: until the first Healthy, failures inside startPeriod only break a success streak.
+    // A success always counts, so a service that is ready early is Healthy early.
+    if !success, status == .unknown, let startedAt,
+      date.timeIntervalSince(startedAt) < check.startPeriod
+    {
+      consecutiveSuccesses = 0
       return status
     }
     if success {
