@@ -35,6 +35,25 @@ wasmbox/
 ### App Sandbox
 The app runs unsandboxed (`Config/wasmbox.entitlements` is empty) so Workload host paths, WASI preopens, and the Apple `container` CLI work as specified. See `docs/adr/0013-app-sandbox-scope.md`.
 
+## Runtime setup
+
+### Wasmtime
+Install `libwasmtime.dylib` with `brew install wasmtime`; this also installs the C headers in
+`/opt/homebrew/include`. Alternatively, download `wasmtime-vX.Y.Z-aarch64-macos-c-api.tar.xz` from
+the [Wasmtime GitHub releases](https://github.com/bytecodealliance/wasmtime/releases), then copy
+`lib/libwasmtime.dylib` to `/usr/local/lib`. The app loads
+`/opt/homebrew/lib/libwasmtime.dylib` or `/usr/local/lib/libwasmtime.dylib`. Use version 48.0.0 or
+newer.
+
+### Apple container
+Download the signed `container-<ver>-installer-signed.pkg` from
+[Apple container releases](https://github.com/apple/container/releases), then install it with
+`sudo installer -pkg <pkg> -target /`. Start it with
+`container system start --enable-kernel-install` to install the default kernel on first start.
+Use version 0.10.0 or newer on Apple silicon with macOS 26. Container needs hardware virtualization;
+inside a VM without nested virtualization, it fails with
+`Virtualization is not available on this hardware`.
+
 ## Development Notes
 
 ### Code Organization

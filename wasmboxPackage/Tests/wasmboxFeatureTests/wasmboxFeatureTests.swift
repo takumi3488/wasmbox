@@ -3,7 +3,66 @@ import Testing
 
 @testable import wasmboxFeature
 
+private var appleContainerAvailabilityTestsEnabled: Bool {
+  #if arch(arm64)
+    if #available(macOS 26, *) { return true }
+  #endif
+  return false
+}
+
+private let homebrewWasmtime = "/opt/homebrew/lib/libwasmtime.dylib"
+private var homebrewWasmtimeInstalled: Bool {
+  FileManager.default.fileExists(atPath: homebrewWasmtime)
+}
+
 struct WasmboxFeatureTests {
+  @Test func runtimeVersionParsesSuffixAndComparesNumericComponents() {
+    #expect(RuntimeVersion("1.2.3-rc.1")?.bareVersion == "1.2.3")
+    #expect(RuntimeVersion("0.10.0")! > RuntimeVersion("0.9.0")!)
+    #expect(RuntimeVersion("51") == RuntimeVersion(major: 51, minor: 0, patch: 0))
+    #expect(RuntimeVersion("1.x.0") == nil)
+  }
+
+  @Test(.enabled(if: appleContainerAvailabilityTestsEnabled))
+  func appleContainerAvailabilityEnforcesMinimumVersion() async throws {
+    func executable(version: String) throws -> URL {
+      let executable = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString)
+      let script = """
+        #!/bin/sh
+        if [ "$1" = system ] && [ "$2" = version ]; then
+          printf '%s' '[{"appName":"container","version":"\(version)"}]'
+        elif [ "$1" = system ] && [ "$2" = status ]; then
+          printf '%s' '{"status":"running"}'
+        else
+          exit 1
+        fi
+        """
+      try Data(script.utf8).write(to: executable)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o755], ofItemAtPath: executable.path)
+      return executable
+    }
+
+    let oldExecutable = try executable(version: "0.9.0")
+    let currentExecutable = try executable(version: "1.7.1")
+    defer {
+      try? FileManager.default.removeItem(at: oldExecutable)
+      try? FileManager.default.removeItem(at: currentExecutable)
+    }
+
+    let oldAvailability =
+      await AppleContainerRuntimeAdapter(executableURL: oldExecutable).checkAvailability()
+    #expect(
+      oldAvailability
+        == .unavailable(
+          reason: "Apple container 0.9.0 is older than the minimum supported version 0.10.0"))
+
+    let currentAvailability =
+      await AppleContainerRuntimeAdapter(executableURL: currentExecutable).checkAvailability()
+    #expect(currentAvailability == .available(version: "1.7.1"))
+  }
+
   private func wasmRevision(
     source: String = "/tmp/example.wasm",
     mode: ExecutionMode = .once,
@@ -653,12 +712,26 @@ struct WasmboxFeatureTests {
     #expect(updated.draftRevision.pinnedArtifactID == String(repeating: "a", count: 64))
   }
 
-  @Test func wasmtimeReportsUnavailableWhenConfiguredLibraryIsMissing() async {
+  // The shim keeps one process-wide libwasmtime; once a test loads it, every adapter sees it.
+  @Test(.disabled(if: homebrewWasmtimeInstalled))
+  func wasmtimeReportsUnavailableWhenConfiguredLibraryIsMissing() async {
     let adapter = WasmtimeRuntimeAdapter(libraryNames: ["/definitely/missing/libwasmtime.dylib"])
     let availability = await adapter.checkAvailability()
 
     #expect(availability == .unavailable(reason: "Wasmtime C API could not be loaded"))
   }
+
+  @Test(.enabled(if: homebrewWasmtimeInstalled))
+  func wasmtimeReportsVersionOfInstalledLibrary() async throws {
+    let availability = await WasmtimeRuntimeAdapter(libraryNames: [homebrewWasmtime])
+      .checkAvailability()
+    guard case .available(let reported) = availability else {
+      Issue.record("Expected available, got \(availability)")
+      return
+    }
+    #expect(try #require(RuntimeVersion(reported)).major >= 48)
+  }
+
   @Test func logStoreMasksSecretsSplitAcrossAppendsAndPreservesMergedAppendOrder() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let logs = FileLogStore(rootURL: root)

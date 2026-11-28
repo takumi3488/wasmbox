@@ -83,6 +83,33 @@ private final class ProcessCompletion: @unchecked Sendable {
   }
 }
 
+/// `major[.minor[.patch]]`, ignoring a `-prerelease` or `+build` suffix; missing parts are 0.
+struct RuntimeVersion: Comparable, Sendable {
+  let major: UInt64
+  let minor: UInt64
+  let patch: UInt64
+
+  init?(_ version: String) {
+    let core = version.prefix { $0 != "-" && $0 != "+" }
+    let parts = core.split(separator: ".", omittingEmptySubsequences: false).map { UInt64($0) }
+    guard (1...3).contains(parts.count), !parts.contains(nil) else { return nil }
+    let numbers = parts.compactMap { $0 } + [0, 0]
+    self.init(major: numbers[0], minor: numbers[1], patch: numbers[2])
+  }
+
+  init(major: UInt64, minor: UInt64, patch: UInt64) {
+    self.major = major
+    self.minor = minor
+    self.patch = patch
+  }
+
+  var bareVersion: String { "\(major).\(minor).\(patch)" }
+
+  static func < (lhs: Self, rhs: Self) -> Bool {
+    (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+  }
+}
+
 public protocol RuntimeAdapter: Sendable {
   var kind: RuntimeKind { get }
   var supportsPortHandoff: Bool { get }
@@ -304,6 +331,8 @@ public actor AppleContainerRuntimeAdapter: RuntimeAdapter {
   public init(executableURL: URL = AppleContainerRuntimeAdapter.defaultExecutableURL) {
     self.executableURL = executableURL
   }
+  // `system status --format json` is available starting with 0.10.0.
+  private static let minimumSupportedVersion = RuntimeVersion(major: 0, minor: 10, patch: 0)
 
   public func checkAvailability() async -> RuntimeAvailability {
     #if !arch(arm64)
@@ -321,17 +350,23 @@ public actor AppleContainerRuntimeAdapter: RuntimeAdapter {
       do {
         let versionOutput = try await runProcess(
           arguments: ["system", "version", "--format", "json"])
-        _ = try await runProcess(arguments: ["system", "status", "--format", "json"])
         guard let data = versionOutput.data(using: .utf8),
           let entries = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-          let version = entries.first(where: { $0["appName"] as? String == "container" })?[
+          let rawVersion = entries.first(where: { $0["appName"] as? String == "container" })?[
             "version"]
             as? String,
-          !version.isEmpty
+          let version = RuntimeVersion(rawVersion)
         else {
           return .unavailable(reason: "Apple container version could not be determined")
         }
-        return .available(version: version)
+        guard version >= Self.minimumSupportedVersion else {
+          return .unavailable(
+            reason:
+              "Apple container \(version.bareVersion) is older than the minimum supported version \(Self.minimumSupportedVersion.bareVersion)"
+          )
+        }
+        _ = try await runProcess(arguments: ["system", "status", "--format", "json"])
+        return .available(version: version.bareVersion)
       } catch {
         return .unavailable(reason: error.localizedDescription)
       }
@@ -651,18 +686,35 @@ public actor WasmtimeRuntimeAdapter: RuntimeAdapter {
     self.libraryNames = libraryNames
   }
 
+  // The shim targets the >=48 C API ABI.
+  private static let minimumSupportedMajor: UInt64 = 48
+
   public func checkAvailability() async -> RuntimeAvailability {
+    var versionBuffer = [CChar](repeating: 0, count: 128)
     var message = [CChar](repeating: 0, count: 1024)
     let loaded = withCStringArray(libraryNames) { paths, count in
-      message.withUnsafeMutableBufferPointer { buffer in
-        wasmbox_wasmtime_runtime_available(
-          paths, count, buffer.baseAddress, buffer.count)
+      versionBuffer.withUnsafeMutableBufferPointer { version in
+        message.withUnsafeMutableBufferPointer { buffer in
+          wasmbox_wasmtime_runtime_available(
+            paths, count, version.baseAddress, version.count, buffer.baseAddress, buffer.count)
+        }
       }
     }
     guard loaded != 0 else {
       return .unavailable(reason: Self.message(from: message))
     }
-    return .available(version: "Wasmtime C API")
+    // Wasmtime 47+ records only its major version in serialized modules.
+    let reported = Self.message(from: versionBuffer)
+    guard let version = RuntimeVersion(reported) else {
+      return .unavailable(reason: "Wasmtime version could not be determined")
+    }
+    guard version.major >= Self.minimumSupportedMajor else {
+      return .unavailable(
+        reason:
+          "Wasmtime \(reported) is older than the minimum supported version \(Self.minimumSupportedMajor)"
+      )
+    }
+    return .available(version: reported)
   }
 
   public func start(
