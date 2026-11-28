@@ -773,8 +773,9 @@ public actor WasmtimeRuntimeAdapter: RuntimeAdapter {
           buffer.count)
       }
     }
+    // Wasm runs live in this process; an unknown run ended with an earlier app session.
     guard inspected != 0 else {
-      throw RuntimeError.notFound(Self.message(from: message))
+      return RuntimeInspection(runtimeName: runtimeName, state: .stopped)
     }
     return RuntimeInspection(
       runtimeName: runtimeName,
