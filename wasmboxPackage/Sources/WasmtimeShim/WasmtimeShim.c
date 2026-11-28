@@ -111,6 +111,8 @@ typedef void (*fn_wasmtime_error_message)(
 typedef bool (*fn_wasmtime_error_exit_status)(const wasmtime_error_t *, int *);
 typedef void (*fn_wasm_trap_delete)(wasm_trap_t *);
 typedef void (*fn_wasm_byte_vec_delete)(wasm_byte_vec_t *);
+typedef wasmtime_error_t *(*fn_wasmtime_module_serialize)(
+    const wasmtime_module_t *, wasm_byte_vec_t *);
 
 struct WasmtimeApi {
   void *handle;
@@ -137,6 +139,7 @@ struct WasmtimeApi {
   fn_wasmtime_linker_define_wasi wasmtime_linker_define_wasi;
   fn_wasmtime_module_new wasmtime_module_new;
   fn_wasmtime_module_delete wasmtime_module_delete;
+  fn_wasmtime_module_serialize wasmtime_module_serialize;
   fn_wasmtime_linker_instantiate wasmtime_linker_instantiate;
   fn_wasmtime_instance_export_get wasmtime_instance_export_get;
   fn_wasmtime_func_call wasmtime_func_call;
@@ -151,6 +154,7 @@ struct WasmtimeApi {
 static pthread_mutex_t api_mutex = PTHREAD_MUTEX_INITIALIZER;
 static WasmtimeApi api;
 static bool api_loaded = false;
+static char wasmtime_version[128];
 
 static pthread_mutex_t runs_mutex = PTHREAD_MUTEX_INITIALIZER;
 static WasmtimeRun *runs = NULL;
@@ -268,6 +272,115 @@ static void error_message(const WasmtimeApi *loaded_api,
   loaded_api->wasm_byte_vec_delete(&vector);
 }
 
+static uint16_t read_u16_le(const uint8_t *bytes) {
+  return (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
+}
+
+static uint32_t read_u32_le(const uint8_t *bytes) {
+  return (uint32_t)bytes[0] |
+         ((uint32_t)bytes[1] << 8) |
+         ((uint32_t)bytes[2] << 16) |
+         ((uint32_t)bytes[3] << 24);
+}
+
+static uint64_t read_u64_le(const uint8_t *bytes) {
+  return (uint64_t)read_u32_le(bytes) |
+         ((uint64_t)read_u32_le(bytes + 4) << 32);
+}
+
+static bool contains_range(size_t total, uint64_t offset, uint64_t length) {
+  return offset <= (uint64_t)total && length <= (uint64_t)total - offset;
+}
+
+static void read_wasmtime_version(const wasm_byte_vec_t *serialized) {
+  const uint8_t *bytes = (const uint8_t *)serialized->data;
+  size_t length = serialized->size;
+  if (bytes == NULL || length < 64 ||
+      memcmp(bytes, "\x7f" "ELF", 4) != 0 ||
+      bytes[4] != 2 || bytes[5] != 1) {
+    return;
+  }
+
+  uint64_t section_offset = read_u64_le(bytes + 0x28);
+  uint16_t section_entry_size = read_u16_le(bytes + 0x3a);
+  uint16_t section_count = read_u16_le(bytes + 0x3c);
+  uint16_t string_section_index = read_u16_le(bytes + 0x3e);
+  if (section_entry_size < 64 || section_count == 0 ||
+      string_section_index >= section_count ||
+      !contains_range(length, section_offset, 0) ||
+      section_count > (length - (size_t)section_offset) / section_entry_size) {
+    return;
+  }
+
+  const uint8_t *string_section_header =
+      bytes + (size_t)section_offset +
+      (size_t)string_section_index * section_entry_size;
+  uint64_t string_offset = read_u64_le(string_section_header + 0x18);
+  uint64_t string_size = read_u64_le(string_section_header + 0x20);
+  if (!contains_range(length, string_offset, string_size)) return;
+  const char *section_names = (const char *)bytes + (size_t)string_offset;
+
+  for (uint16_t index = 0; index < section_count; index++) {
+    const uint8_t *header =
+        bytes + (size_t)section_offset + (size_t)index * section_entry_size;
+    uint32_t name_offset = read_u32_le(header);
+    uint64_t data_offset = read_u64_le(header + 0x18);
+    uint64_t data_size = read_u64_le(header + 0x20);
+    if (name_offset >= string_size ||
+        !contains_range(length, data_offset, data_size)) {
+      continue;
+    }
+    const char *name = section_names + name_offset;
+    size_t name_capacity = (size_t)(string_size - name_offset);
+    const char *terminator = (const char *)memchr(name, '\0', name_capacity);
+    static const char target_name[] = ".wasmtime.engine";
+    if (terminator == NULL ||
+        (size_t)(terminator - name) != sizeof(target_name) - 1 ||
+        memcmp(name, target_name, sizeof(target_name) - 1) != 0) {
+      continue;
+    }
+
+    const uint8_t *data = bytes + (size_t)data_offset;
+    if (data_size < 2 || data[0] != 0) return;
+    size_t version_length = data[1];
+    const uint8_t *version_data = data + 2;
+    if (version_length == 0 ||
+        version_length >= sizeof(wasmtime_version) ||
+        version_length > data_size - 2 ||
+        memchr(version_data, '\0', version_length) != NULL) {
+      return;
+    }
+    memcpy(wasmtime_version, version_data, version_length);
+    wasmtime_version[version_length] = '\0';
+    return;
+  }
+}
+
+static void determine_wasmtime_version_locked(void) {
+  wasmtime_version[0] = '\0';
+  static const uint8_t empty_module[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00
+  };
+  wasm_config_t *config = api.wasm_config_new();
+  if (config == NULL) return;
+
+  wasm_engine_t *engine = api.wasm_engine_new_with_config(config);
+  config = NULL;
+  if (engine == NULL) return;
+
+  wasmtime_module_t *module = NULL;
+  wasmtime_error_t *error =
+      api.wasmtime_module_new(engine, empty_module, sizeof(empty_module), &module);
+  wasm_byte_vec_t serialized = {0, NULL};
+  if (error == NULL) error = api.wasmtime_module_serialize(module, &serialized);
+  if (error == NULL) read_wasmtime_version(&serialized);
+
+  if (error != NULL) api.wasmtime_error_delete(error);
+  api.wasm_byte_vec_delete(&serialized);
+  if (module != NULL) api.wasmtime_module_delete(module);
+  api.wasm_engine_delete(engine);
+}
+
 #define LOAD_SYMBOL(target, symbol)                                             \
   do {                                                                          \
     *(void **)(&(target)) = dlsym(handle, (symbol));                            \
@@ -321,6 +434,7 @@ static bool load_api_locked(const char *const *library_paths, size_t library_cou
   LOAD_SYMBOL(api.wasmtime_linker_define_wasi, "wasmtime_linker_define_wasi");
   LOAD_SYMBOL(api.wasmtime_module_new, "wasmtime_module_new");
   LOAD_SYMBOL(api.wasmtime_module_delete, "wasmtime_module_delete");
+  LOAD_SYMBOL(api.wasmtime_module_serialize, "wasmtime_module_serialize");
   LOAD_SYMBOL(api.wasmtime_linker_instantiate, "wasmtime_linker_instantiate");
   LOAD_SYMBOL(api.wasmtime_instance_export_get, "wasmtime_instance_export_get");
   LOAD_SYMBOL(api.wasmtime_func_call, "wasmtime_func_call");
@@ -331,6 +445,7 @@ static bool load_api_locked(const char *const *library_paths, size_t library_cou
   LOAD_SYMBOL(api.wasm_trap_delete, "wasm_trap_delete");
   LOAD_SYMBOL(api.wasm_byte_vec_delete, "wasm_byte_vec_delete");
   api_loaded = true;
+  determine_wasmtime_version_locked();
   return true;
 }
 
@@ -577,12 +692,16 @@ done:
 int wasmbox_wasmtime_runtime_available(
     const char *const *library_paths,
     size_t library_count,
+    char *version,
+    size_t version_capacity,
     char *message,
     size_t message_capacity) {
+  set_message(version, version_capacity, "");
   if (!load_api(library_paths, library_count)) {
     set_message(message, message_capacity, "Wasmtime C API could not be loaded");
     return 0;
   }
+  set_message(version, version_capacity, wasmtime_version);
   set_message(message, message_capacity, "Wasmtime C API loaded");
   return 1;
 }

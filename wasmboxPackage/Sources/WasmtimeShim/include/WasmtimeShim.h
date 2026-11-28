@@ -15,6 +15,8 @@ enum wasmbox_wasmtime_state {
 int wasmbox_wasmtime_runtime_available(
     const char *const *library_paths,
     size_t library_count,
+    char *version,
+    size_t version_capacity,
     char *message,
     size_t message_capacity);
 
