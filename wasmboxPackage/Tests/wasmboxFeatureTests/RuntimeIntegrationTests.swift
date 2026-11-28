@@ -96,11 +96,32 @@ struct WasmtimeIntegrationTests {
     #expect(try await adapter.listManagedProcesses().isEmpty)
   }
 
+  @Test func recoveryFinishesRunLostWithEarlierAppSession() async throws {
+    let module = try Self.fixtureURL()
+    let store = InMemoryStore()
+    let service = WorkloadService(store: store, runtime: adapter)
+    let workload = try await service.createWorkload(
+      name: "lost",
+      revision: WorkloadRevision(spec: .wasm(WasmSpec(source: .localPath(module.path)))))
+    var lost = Run(workloadID: workload.id, trigger: .manual, resolvedSource: module.path)
+    lost.adopt(processID: "previous-session")
+    try await store.saveRun(lost)
+
+    await service.recoverRuntimeState()
+
+    let recovered = try #require(
+      try await service.runs(workloadID: workload.id).first { $0.id == lost.id })
+    #expect(recovered.state.isTerminal)
+  }
+
+  private static func fixtureURL() throws -> URL {
+    try #require(Bundle.module.url(forResource: "wasi-fixture", withExtension: "wasm"))
+  }
+
   private func startFixture(
     _ arguments: [String], environment: [String: String] = [:], preopens: [Mount] = []
   ) async throws -> (RuntimeProcess, Run) {
-    let module = try #require(
-      Bundle.module.url(forResource: "wasi-fixture", withExtension: "wasm"))
+    let module = try Self.fixtureURL()
     let revision = WorkloadRevision(
       spec: .wasm(WasmSpec(source: .localPath(module.path), preopens: preopens)),
       arguments: arguments)
