@@ -406,13 +406,14 @@ Redirect:
 - HTTPS→HTTPSのみ許可
 - HTTPS→HTTPは拒否
 - 最大5回
+- redirect先をヘッダーで検査し、アプリはredirect応答本文を取り込まない
 - 最終URLとresolved hashを記録
 
 Timeout:
 
-- connect timeout: 10秒
-- read timeout: 30秒
-- total timeout: 10分
+- 各HTTPSリクエストの開始からURLSessionが初回応答ヘッダーを通知するまで: 10秒
+- ヘッダー通知後、最後の本文データ通知から: 30秒（本文データ未通知ならヘッダーから）
+- 転送全体（redirect含む）: 単調時計で10分
 
 ## 6. Configuration model
 
