@@ -282,6 +282,13 @@ struct WasmboxFeatureTests {
     #expect(values == ["PLAIN": "explicit", "TOKEN": "secret-value"])
   }
 
+  @Test func defaultServiceKeepsLogsOutOfTheUserLogDirectory() async throws {
+    // Maintenance deletes run logs unknown to the store; a default (in-memory) service sharing the
+    // app's directory wiped the user's logs whenever tests ran.
+    let logs = try #require(await WorkloadService().logs as? FileLogStore)
+    #expect(await logs.rootURL.path.hasPrefix(FileManager.default.temporaryDirectory.path))
+  }
+
   @Test func logStoreMasksKnownSecretsAndTailsLines() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let logs = FileLogStore(rootURL: root)

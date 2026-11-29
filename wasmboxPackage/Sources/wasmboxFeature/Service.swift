@@ -190,7 +190,11 @@ public actor WorkloadService {
     wasmRuntime: (any RuntimeAdapter)? = nil,
     resolver: any ArtifactResolver = LocalArtifactResolver(),
     secretStore: any SecretStore = InMemorySecretStore(),
-    logs: any LogStore = FileLogStore(),
+    // The app passes `FileLogStore()` with its SQLite store. Defaults stay out of the user's log
+    // directory: maintenance deletes every run log the store does not know.
+    logs: any LogStore = FileLogStore(
+      rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(
+        "wasmbox-logs-\(UUID().uuidString)", isDirectory: true)),
     eventBus: DomainEventBus = DomainEventBus(),
     portAllocator: PortAllocator = PortAllocator(),
     healthMonitor: HealthMonitor = HealthMonitor()
