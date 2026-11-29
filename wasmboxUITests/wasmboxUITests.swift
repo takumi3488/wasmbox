@@ -74,7 +74,7 @@ import XCTest
       XCTAssertEqual(status, "Stopped")
     }
 
-    func testVisibleCreateFlowExposesAccessibleControls() throws {
+    func testVisibleCreateCorrectsInvalidSourceWhileEditing() throws {
       app.terminate()
       XCTAssertTrue(app.wait(for: .notRunning, timeout: 30))
 
@@ -96,8 +96,17 @@ import XCTest
       name.click()
       name.typeText("ui-e2e")
       source.click()
+      source.typeText(wasmURL.path + ".missing")
+      let issue = visibleApp.staticTexts["Path does not exist: \(wasmURL.path).missing"]
+      let create = visibleApp.buttons["create-workload"]
+      XCTAssertTrue(issue.waitForExistence(timeout: 5))
+      XCTAssertFalse(create.isEnabled)
+
+      source.typeKey("a", modifierFlags: .command)
       source.typeText(wasmURL.path)
-      visibleApp.buttons["create-workload"].click()
+      XCTAssertTrue(issue.waitForNonExistence(timeout: 5))
+      XCTAssertTrue(create.isEnabled)
+      create.click()
 
       let createdRow = visibleApp.descendants(matching: .any)["workload-ui-e2e"]
       XCTAssertTrue(createdRow.waitForExistence(timeout: 5))

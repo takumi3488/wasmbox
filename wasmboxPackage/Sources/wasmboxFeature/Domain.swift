@@ -922,13 +922,28 @@ public enum ValidationError: Error, Equatable, LocalizedError, Sendable {
 }
 
 public struct ValidationIssue: Equatable, Sendable, Identifiable {
+  enum Input: Equatable, Sendable {
+    case hostPath, guestPath, hostPort, guestPort, socketPermission
+    case environmentKey, secretReference
+    case argument(Int)
+    case healthEndpoint, healthPort
+  }
+
   public let id = UUID()
   public let field: String
   public let message: String
+  let input: Input?
+  let rowID: UUID?
 
   public init(field: String, message: String) {
+    self.init(field: field, message: message, input: nil)
+  }
+
+  init(field: String, message: String, input: Input?, rowID: UUID? = nil) {
     self.field = field
     self.message = message
+    self.input = input
+    self.rowID = rowID
   }
 }
 
@@ -971,6 +986,19 @@ public enum ConfigurationValidator {
     revision: WorkloadRevision,
     fileManager: FileManager = .default
   ) -> [ValidationIssue] {
+    deduplicate(revisionIssues(revision, fileManager: fileManager))
+  }
+
+  static func inlineIssues(revision: WorkloadRevision) -> [ValidationIssue] {
+    revisionIssues(revision, fileManager: .default).map { issue in
+      issue.field == "schedule"
+        ? ValidationIssue(field: "schedule", message: "Invalid five-field cron") : issue
+    }
+  }
+
+  private static func revisionIssues(
+    _ revision: WorkloadRevision, fileManager: FileManager
+  ) -> [ValidationIssue] {
     var issues: [ValidationIssue] = []
     switch revision.spec {
     case .container(let spec):
@@ -1009,7 +1037,9 @@ public enum ConfigurationValidator {
       issues += validateMounts(spec.preopens, field: "preopens", fileManager: fileManager)
       if !revision.ports.isEmpty && !spec.socketPermission {
         issues.append(
-          .init(field: "ports", message: "Wasm port mappings require WASI socket access"))
+          .init(
+            field: "ports", message: "Wasm port mappings require WASI socket access",
+            input: .socketPermission))
       }
     }
     if let pinned = revision.pinnedArtifactID {
@@ -1029,25 +1059,29 @@ public enum ConfigurationValidator {
         issues.append(
           .init(
             field: "ports",
-            message: ValidationError.invalidPort(mapping.guestPort).localizedDescription))
+            message: ValidationError.invalidPort(mapping.guestPort).localizedDescription,
+            input: .guestPort, rowID: mapping.id))
       }
       if !guestPorts.insert(mapping.guestPort).inserted {
         issues.append(
           .init(
             field: "ports",
-            message: ValidationError.duplicateGuestPort(mapping.guestPort).localizedDescription))
+            message: ValidationError.duplicateGuestPort(mapping.guestPort).localizedDescription,
+            input: .guestPort, rowID: mapping.id))
       }
       if let hostPort = mapping.hostPort {
         if !(1...65_535).contains(hostPort) {
           issues.append(
             .init(
-              field: "ports", message: ValidationError.invalidPort(hostPort).localizedDescription))
+              field: "ports", message: ValidationError.invalidPort(hostPort).localizedDescription,
+              input: .hostPort, rowID: mapping.id))
         }
         if !fixedHostPorts.insert(hostPort).inserted {
           issues.append(
             .init(
               field: "ports",
-              message: ValidationError.duplicateHostPort(hostPort).localizedDescription))
+              message: ValidationError.duplicateHostPort(hostPort).localizedDescription,
+              input: .hostPort, rowID: mapping.id))
         }
       }
     }
@@ -1101,25 +1135,32 @@ public enum ConfigurationValidator {
         issues.append(
           .init(
             field: "environment",
-            message: ValidationError.invalidEnvironmentKey(variable.key).localizedDescription))
+            message: ValidationError.invalidEnvironmentKey(variable.key).localizedDescription,
+            input: .environmentKey, rowID: variable.id))
       }
       if !environmentKeys.insert(variable.key).inserted {
         issues.append(
           .init(
             field: "environment",
-            message: ValidationError.duplicateEnvironmentKey(variable.key).localizedDescription))
+            message: ValidationError.duplicateEnvironmentKey(variable.key).localizedDescription,
+            input: .environmentKey, rowID: variable.id))
       }
       if case .secret(let reference) = variable.value,
         reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       {
-        issues.append(.init(field: "environment", message: "Secret reference is required"))
+        issues.append(
+          .init(
+            field: "environment", message: "Secret reference is required",
+            input: .secretReference, rowID: variable.id))
       }
     }
-    if revision.arguments.contains(where: { $0.utf8.contains(0) }) {
+    for (index, argument) in revision.arguments.enumerated() where argument.utf8.contains(0) {
       issues.append(
-        .init(field: "arguments", message: ValidationError.invalidArgument.localizedDescription))
+        .init(
+          field: "arguments", message: ValidationError.invalidArgument.localizedDescription,
+          input: .argument(index)))
     }
-    return deduplicate(issues)
+    return issues
   }
 
   public static func isSHA256(_ value: String) -> Bool {
@@ -1134,29 +1175,40 @@ public enum ConfigurationValidator {
         return [
           .init(
             field: "healthCheck",
-            message: ValidationError.unsupportedHealthCheck.localizedDescription)
+            message: ValidationError.unsupportedHealthCheck.localizedDescription,
+            input: .healthEndpoint)
         ]
       }
       guard !command.isEmpty, command.allSatisfy({ !$0.isEmpty && !$0.utf8.contains(0) }) else {
         return [
-          .init(field: "healthCheck", message: "Command health check requires a valid command")
+          .init(
+            field: "healthCheck", message: "Command health check requires a valid command",
+            input: .healthEndpoint)
         ]
       }
     case .http(let rawURL):
       guard let url = URL(string: rawURL), let scheme = url.scheme?.lowercased(),
         scheme == "http" || scheme == "https", url.host?.isEmpty == false
       else {
-        return [.init(field: "healthCheck", message: "HTTP health check requires a valid URL")]
+        return [
+          .init(
+            field: "healthCheck", message: "HTTP health check requires a valid URL",
+            input: .healthEndpoint)
+        ]
       }
     case .tcp(let host, let port):
       var issues: [ValidationIssue] = []
       if host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        issues.append(.init(field: "healthCheck", message: "TCP health check requires a host"))
+        issues.append(
+          .init(
+            field: "healthCheck", message: "TCP health check requires a host",
+            input: .healthEndpoint))
       }
       if !(1...65_535).contains(port) {
         issues.append(
           .init(
-            field: "healthCheck", message: ValidationError.invalidPort(port).localizedDescription))
+            field: "healthCheck", message: ValidationError.invalidPort(port).localizedDescription,
+            input: .healthPort))
       }
       return issues
     }
@@ -1171,11 +1223,15 @@ public enum ConfigurationValidator {
       if !fileManager.fileExists(atPath: mount.hostPath) {
         issues.append(
           .init(
-            field: field, message: ValidationError.pathNotFound(mount.hostPath).localizedDescription
+            field: field,
+            message: ValidationError.pathNotFound(mount.hostPath).localizedDescription,
+            input: .hostPath, rowID: mount.id
           ))
       }
       if mount.guestPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        issues.append(.init(field: field, message: "Guest path is required"))
+        issues.append(
+          .init(
+            field: field, message: "Guest path is required", input: .guestPath, rowID: mount.id))
       }
       return issues
     }
