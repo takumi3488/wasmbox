@@ -12,7 +12,7 @@
 - Wasm port mappingは起動時に`RuntimeError.invalid`として失敗させ、`Failed` Runとして記録する。socket許可設定は保存可能なままとし、runtime側が対応した時点で有効化する。
 - Wasm metricsは`nil`を返し、UIは「Metrics unavailable for Wasmtime」と明示する。
 - `RuntimeAdapter.supportsPortHandoff`は本番adapterで`false`とし、rolling update要求はnormal restartへ委譲する。
-- Container logsは`container logs`の単一streamをstdoutとして保存し、merged viewで表示する。stderr分離はruntimeが分離出力を提供した時点で実装する。
+- Container logsは`container logs`の単一streamをstdoutとして保存し、merged viewで表示する。stderr分離はruntimeが分離出力を提供した時点で実装する。2026-11-29にcontainer 1.7.1で再確認: runtimeはstdoutとstderrを同じbundle内の`stdio.log`に書き、`container logs`にもstream選択のoptionがない（`--boot`/`--follow`/`-n`のみ）。
 
 ## Consequences
 
