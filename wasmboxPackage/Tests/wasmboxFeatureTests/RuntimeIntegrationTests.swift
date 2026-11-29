@@ -129,6 +129,37 @@ struct WasmtimeIntegrationTests {
     #expect(try await adapter.listManagedProcesses().isEmpty)
   }
 
+  @Test func healthCheckTracksHostServiceAndStopsGuestWhenItGoesAway() async throws {
+    let module = try Self.fixtureURL()
+    let artifact = ResolvedArtifact(
+      id: "wasi-fixture", source: module.path, contentHash: "wasi-fixture",
+      localPath: module.path)
+    let service = WorkloadService(
+      runtime: adapter, resolver: InMemoryArtifactResolver(artifacts: [module.path: artifact]))
+    let listener = try RuntimeIntegration.TCPListener()
+    var revision = WorkloadRevision(
+      spec: .wasm(WasmSpec(source: .localPath(module.path))), executionMode: .alwaysOn,
+      arguments: ["spin"],
+      healthCheck: HealthCheck(
+        kind: .tcp(host: "127.0.0.1", port: listener.port), failureThreshold: 1))
+    revision.restartPolicy.maxRestartAttempts = 0
+    let workload = try await service.createWorkload(name: "health", revision: revision)
+    let run = try await service.startWorkload(id: workload.id)
+    let started = try #require(run.startedTime)
+
+    // Inside the default 10 s startPeriod: a passing probe already means Healthy.
+    try await service.poll(at: started.addingTimeInterval(1))
+    #expect(try await service.status(workloadID: workload.id).health == .healthy)
+
+    listener.close()
+    try await service.poll(at: started.addingTimeInterval(2))
+
+    let stopped = try #require(
+      try await service.runs(workloadID: workload.id).first { $0.id == run.id })
+    #expect(stopped.terminationReason == .abnormalKill)
+    #expect(try await adapter.listManagedProcesses().isEmpty)
+  }
+
   @Test func recoveryFinishesRunLostWithEarlierAppSession() async throws {
     let module = try Self.fixtureURL()
     let store = InMemoryStore()
@@ -266,6 +297,39 @@ enum RuntimeIntegration {
     process.arguments = ["delete", "--force", name]
     try? process.run()
     process.waitUntilExit()
+  }
+
+  /// A loopback TCP listener on an ephemeral port, standing in for a host-side service.
+  final class TCPListener {
+    let port: Int
+    private var descriptor: Int32
+
+    init() throws {
+      let fd = socket(AF_INET, SOCK_STREAM, 0)
+      var address = sockaddr_in()
+      address.sin_family = sa_family_t(AF_INET)
+      address.sin_addr.s_addr = inet_addr("127.0.0.1")
+      var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+      let bound = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          bind(fd, $0, length) == 0 && listen(fd, 8) == 0 && getsockname(fd, $0, &length) == 0
+        }
+      }
+      guard fd >= 0, bound else {
+        Darwin.close(fd)
+        throw IntegrationTimeout()
+      }
+      descriptor = fd
+      port = Int(UInt16(bigEndian: address.sin_port))
+    }
+
+    func close() {
+      guard descriptor >= 0 else { return }
+      Darwin.close(descriptor)
+      descriptor = -1
+    }
+
+    deinit { close() }
   }
 
   struct IntegrationTimeout: Error {}

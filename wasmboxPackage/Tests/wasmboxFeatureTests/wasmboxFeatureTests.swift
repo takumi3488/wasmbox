@@ -112,6 +112,29 @@ struct WasmboxFeatureTests {
     #expect(await runtime.stoppedProcesses.count == 1)
   }
 
+  @Test func unhealthyWorkloadRestartsOnlyAfterGracePeriod() async throws {
+    let runtime = MockRuntimeAdapter()
+    let service = WorkloadService(
+      runtime: runtime,
+      resolver: InMemoryArtifactResolver(artifacts: ["/tmp/example.wasm": artifact()]))
+    var revision = try wasmRevision(mode: .alwaysOn)
+    // Nothing listens on port 9, so every probe is refused at once.
+    revision.healthCheck = HealthCheck(
+      kind: .http(url: "http://127.0.0.1:9"), failureThreshold: 1, startPeriod: 0,
+      unhealthyGracePeriod: 30)
+    revision.restartPolicy.maxRestartAttempts = 0
+    let workload = try await service.createWorkload(name: "grace", revision: revision)
+    let run = try await service.startWorkload(id: workload.id)
+    let started = try #require(run.startedTime)
+
+    try await service.poll(at: started.addingTimeInterval(1))
+    #expect(try await service.status(workloadID: workload.id).health == .unhealthy)
+    #expect(await runtime.stoppedProcesses.isEmpty)
+
+    try await service.poll(at: started.addingTimeInterval(31))
+    #expect(await runtime.stoppedProcesses.count == 1)
+  }
+
   @Test func workloadKeepsDraftSeparateUntilApply() throws {
     var workload = Workload(name: "demo", activeRevision: try wasmRevision())
     var draft = workload.draftRevision
@@ -207,6 +230,46 @@ struct WasmboxFeatureTests {
       tracker.record(success: true, check: check, at: start.addingTimeInterval(18)) == .unhealthy)
     #expect(
       tracker.record(success: true, check: check, at: start.addingTimeInterval(19)) == .healthy)
+  }
+
+  @Test func healthTrackerBecomesHealthyOnSuccessInsideStartPeriod() {
+    var tracker = HealthTracker()
+    let check = HealthCheck(kind: .http(url: "http://localhost"), failureThreshold: 1)
+    let start = Date(timeIntervalSince1970: 100)
+    tracker.start(at: start)
+
+    #expect(
+      tracker.record(success: false, check: check, at: start.addingTimeInterval(1)) == .unknown)
+    #expect(
+      tracker.record(success: true, check: check, at: start.addingTimeInterval(2)) == .healthy)
+  }
+
+  @Test func healthTrackerCountsFailuresInsideStartPeriodAfterFirstHealthy() {
+    var tracker = HealthTracker()
+    let check = HealthCheck(kind: .http(url: "http://localhost"), failureThreshold: 2)
+    let start = Date(timeIntervalSince1970: 100)
+    tracker.start(at: start)
+    tracker.record(success: true, check: check, at: start.addingTimeInterval(1))
+
+    #expect(
+      tracker.record(success: false, check: check, at: start.addingTimeInterval(2)) == .healthy)
+    #expect(
+      tracker.record(success: false, check: check, at: start.addingTimeInterval(3)) == .unhealthy)
+    #expect(tracker.restartEligible(check: check, at: start.addingTimeInterval(3)))
+  }
+
+  @Test func healthTrackerStartupFailureBreaksSuccessStreak() {
+    var tracker = HealthTracker()
+    let check = HealthCheck(kind: .http(url: "http://localhost"), successThreshold: 2)
+    let start = Date(timeIntervalSince1970: 100)
+    tracker.start(at: start)
+
+    tracker.record(success: true, check: check, at: start.addingTimeInterval(1))
+    tracker.record(success: false, check: check, at: start.addingTimeInterval(2))
+    #expect(
+      tracker.record(success: true, check: check, at: start.addingTimeInterval(3)) == .unknown)
+    #expect(
+      tracker.record(success: true, check: check, at: start.addingTimeInterval(4)) == .healthy)
   }
 
   @Test func environmentResolverReadsSecretsWithoutHostInheritance() async throws {
