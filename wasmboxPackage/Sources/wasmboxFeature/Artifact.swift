@@ -84,19 +84,38 @@ public actor ArtifactCache {
   }
 }
 
+struct ArtifactDownloadTimeouts: Sendable {
+  var firstResponse: TimeInterval = 10
+  var readIdle: TimeInterval = 30
+  var total: TimeInterval = 600
+}
+
 public struct LocalArtifactResolver: ArtifactResolver, @unchecked Sendable {
   public let cache: ArtifactCache
   private let fileManager: FileManager
   private let containerExecutableURL: URL
+  private let downloadTimeouts: ArtifactDownloadTimeouts
 
   public init(
     cache: ArtifactCache = ArtifactCache(),
     fileManager: FileManager = .default,
     containerExecutableURL: URL = AppleContainerRuntimeAdapter.defaultExecutableURL
   ) {
+    self.init(
+      cache: cache, fileManager: fileManager, containerExecutableURL: containerExecutableURL,
+      downloadTimeouts: ArtifactDownloadTimeouts())
+  }
+
+  init(
+    cache: ArtifactCache,
+    fileManager: FileManager = .default,
+    containerExecutableURL: URL = AppleContainerRuntimeAdapter.defaultExecutableURL,
+    downloadTimeouts: ArtifactDownloadTimeouts
+  ) {
     self.cache = cache
     self.fileManager = fileManager
     self.containerExecutableURL = containerExecutableURL
+    self.downloadTimeouts = downloadTimeouts
   }
 
   public func resolve(
@@ -333,19 +352,14 @@ public struct LocalArtifactResolver: ArtifactResolver, @unchecked Sendable {
     var redirects = 0
     let data: Data
     var finalURL = currentURL
-    let totalDeadline = Date().addingTimeInterval(600)
+    let totalDeadline = DispatchTime.now() + downloadTimeouts.total
     while true {
       do {
-        let remaining = totalDeadline.timeIntervalSinceNow
-        guard remaining > 0 else {
-          throw ArtifactResolutionError.network("Total timeout after 10 minutes")
-        }
         let (downloaded, http) = try await ArtifactDownloadClient(
-          allowInsecureTLS: allowInsecureTLS, totalTimeout: remaining
+          allowInsecureTLS: allowInsecureTLS, timeouts: downloadTimeouts,
+          totalDeadline: totalDeadline
         ).download(currentURL)
-        if (300...399).contains(http.statusCode),
-          let location = http.value(forHTTPHeaderField: "Location")
-        {
+        if let location = http.artifactRedirectLocation {
           guard let redirected = URL(string: location, relativeTo: currentURL)?.absoluteURL else {
             throw ArtifactResolutionError.invalidURL(location)
           }
@@ -357,12 +371,11 @@ public struct LocalArtifactResolver: ArtifactResolver, @unchecked Sendable {
           currentURL = redirected
           continue
         }
-        guard (200...299).contains(http.statusCode) else {
-          throw ArtifactResolutionError.network("HTTP \(http.statusCode)")
-        }
         data = downloaded
         finalURL = http.url ?? currentURL
         break
+      } catch is CancellationError {
+        throw CancellationError()
       } catch let error as ArtifactResolutionError {
         throw error
       } catch {
@@ -449,83 +462,106 @@ public struct InMemoryArtifactResolver: ArtifactResolver, Sendable {
   }
 }
 
+extension HTTPURLResponse {
+  fileprivate var artifactRedirectLocation: String? {
+    (300...399).contains(statusCode) ? value(forHTTPHeaderField: "Location") : nil
+  }
+}
+
 private final class ArtifactDownloadClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private let allowInsecureTLS: Bool
-  private let totalTimeout: TimeInterval
-  private let lock = NSLock()
+  private let timeouts: ArtifactDownloadTimeouts
+  private let totalDeadline: DispatchTime
+
+  // Start, cancellation, timer and delegate callbacks all run on this queue.
+  private let queue = DispatchQueue(label: "wasmbox.artifact-download")
   private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
   private var session: URLSession?
-  private var task: URLSessionDataTask?
+  private var timer: DispatchSourceTimer?
+  private var phaseDeadline: DispatchTime = .distantFuture
   private var response: HTTPURLResponse?
   private var data = Data()
-  private var connectTimer: DispatchWorkItem?
-  private var readTimer: DispatchWorkItem?
-  private var totalTimer: DispatchWorkItem?
   private var finished = false
 
-  init(allowInsecureTLS: Bool, totalTimeout: TimeInterval = 600) {
+  init(
+    allowInsecureTLS: Bool, timeouts: ArtifactDownloadTimeouts, totalDeadline: DispatchTime
+  ) {
     self.allowInsecureTLS = allowInsecureTLS
-    self.totalTimeout = totalTimeout
+    self.timeouts = timeouts
+    self.totalDeadline = totalDeadline
   }
 
   func download(_ url: URL) async throws -> (Data, HTTPURLResponse) {
-    try await withTaskCancellationHandler {
+    return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        start(url: url, continuation: continuation)
+        queue.async { self.start(url, continuation: continuation) }
       }
     } onCancel: {
-      finish(.failure(CancellationError()))
+      queue.async { self.finish(.failure(CancellationError())) }
     }
   }
 
   private func start(
-    url: URL,
-    continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
+    _ url: URL, continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
   ) {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = 600
-    configuration.timeoutIntervalForResource = 600
-    let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-    let task = session.dataTask(with: URLRequest(url: url))
-    lock.lock()
-    self.continuation = continuation
-    self.session = session
-    self.task = task
-    lock.unlock()
-    connectTimer = schedule(after: 10, message: "Connect timeout after 10 seconds")
-    totalTimer = schedule(after: totalTimeout, message: "Total timeout after 10 minutes")
-    task.resume()
-  }
-
-  private func schedule(after seconds: TimeInterval, message: String) -> DispatchWorkItem {
-    let item = DispatchWorkItem { [weak self] in
-      self?.finish(.failure(ArtifactResolutionError.network(message)))
+    guard !finished else {
+      continuation.resume(throwing: CancellationError())
+      return
     }
-    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: item)
-    return item
+    self.continuation = continuation
+    phaseDeadline = .now() + timeouts.firstResponse
+    guard beforeDeadline() else { return }
+
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = timeouts.total
+    configuration.timeoutIntervalForResource = timeouts.total
+    let delegateQueue = OperationQueue()
+    delegateQueue.maxConcurrentOperationCount = 1
+    delegateQueue.underlyingQueue = queue
+    let session = URLSession(
+      configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+    self.session = session
+
+    let timer = DispatchSource.makeTimerSource(queue: queue)
+    timer.setEventHandler { [weak self] in
+      guard let self, self.beforeDeadline() else { return }
+      self.armTimer()
+    }
+    self.timer = timer
+    armTimer()
+    timer.activate()
+    if beforeDeadline() { session.dataTask(with: URLRequest(url: url)).resume() }
   }
 
-  private func resetReadTimer() {
-    readTimer?.cancel()
-    readTimer = schedule(after: 30, message: "Read timeout after 30 seconds")
+  private func armTimer() {
+    timer?.schedule(deadline: min(totalDeadline, phaseDeadline))
+  }
+
+  private func beforeDeadline() -> Bool {
+    guard !finished else { return false }
+    let now = DispatchTime.now()
+    let message: String
+    if now >= totalDeadline {
+      message = "Total transfer timeout"
+    } else if now >= phaseDeadline {
+      message = response == nil ? "First response timeout" : "Read timeout"
+    } else {
+      return true
+    }
+    finish(.failure(ArtifactResolutionError.network(message)))
+    return false
   }
 
   private func finish(_ result: Result<(Data, HTTPURLResponse), Error>) {
-    lock.lock()
-    guard !finished else {
-      lock.unlock()
-      return
-    }
+    guard !finished else { return }
     finished = true
-    let continuation = self.continuation
-    self.continuation = nil
-    connectTimer?.cancel()
-    readTimer?.cancel()
-    totalTimer?.cancel()
-    let session = self.session
-    lock.unlock()
+    timer?.cancel()
+    timer = nil
     session?.invalidateAndCancel()
+    session = nil
+    data = Data()
     continuation?.resume(with: result)
+    continuation = nil
   }
 
   func urlSession(
@@ -534,24 +570,35 @@ private final class ArtifactDownloadClient: NSObject, URLSessionDataDelegate, @u
     didReceive response: URLResponse,
     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
   ) {
-    guard let response = response as? HTTPURLResponse else {
+    guard beforeDeadline() else {
+      completionHandler(.cancel)
+      return
+    }
+    guard let http = response as? HTTPURLResponse else {
       completionHandler(.cancel)
       finish(.failure(ArtifactResolutionError.network("Non-HTTP response")))
       return
     }
-    lock.lock()
-    self.response = response
-    connectTimer?.cancel()
-    resetReadTimer()
-    lock.unlock()
+    if http.artifactRedirectLocation != nil {
+      completionHandler(.cancel)
+      finish(.success((Data(), http)))
+      return
+    }
+    guard (200...299).contains(http.statusCode) else {
+      completionHandler(.cancel)
+      finish(.failure(ArtifactResolutionError.network("HTTP \(http.statusCode)")))
+      return
+    }
+    self.response = http
+    phaseDeadline = .now() + timeouts.readIdle
+    armTimer()
     completionHandler(.allow)
   }
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-    lock.lock()
+    guard beforeDeadline() else { return }
+    phaseDeadline = .now() + timeouts.readIdle
     self.data.append(data)
-    resetReadTimer()
-    lock.unlock()
   }
 
   func urlSession(
@@ -559,14 +606,11 @@ private final class ArtifactDownloadClient: NSObject, URLSessionDataDelegate, @u
     task: URLSessionTask,
     didCompleteWithError error: Error?
   ) {
+    guard beforeDeadline() else { return }
     if let error {
       finish(.failure(error))
       return
     }
-    lock.lock()
-    let response = self.response
-    let data = self.data
-    lock.unlock()
     guard let response else {
       finish(.failure(ArtifactResolutionError.network("Missing HTTP response")))
       return
@@ -579,6 +623,10 @@ private final class ArtifactDownloadClient: NSObject, URLSessionDataDelegate, @u
     didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
+    guard beforeDeadline() else {
+      completionHandler(.cancelAuthenticationChallenge, nil)
+      return
+    }
     guard allowInsecureTLS, let trust = challenge.protectionSpace.serverTrust else {
       completionHandler(.performDefaultHandling, nil)
       return
@@ -594,5 +642,8 @@ private final class ArtifactDownloadClient: NSObject, URLSessionDataDelegate, @u
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
     completionHandler(nil)
+    if beforeDeadline(), response.artifactRedirectLocation != nil {
+      finish(.success((Data(), response)))
+    }
   }
 }
