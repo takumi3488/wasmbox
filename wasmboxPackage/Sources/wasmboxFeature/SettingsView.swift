@@ -7,11 +7,6 @@ public struct WorkloadSettingsView: View {
     case tcp
   }
 
-  private enum DraftBuildError: LocalizedError {
-    case invalidCron
-    var errorDescription: String? { "Invalid five-field cron" }
-  }
-
   private struct PortEditor: Identifiable {
     let id: UUID
     var guest: String
@@ -203,13 +198,13 @@ public struct WorkloadSettingsView: View {
       : [.http, .tcp]
   }
 
-  private var liveIssues: [ValidationIssue] {
-    do { return ConfigurationValidator.validate(revision: try makeRevision()) } catch {
-      return [.init(field: "schedule", message: error.localizedDescription)]
-    }
+  private var cron: CronExpression? {
+    executionMode == .scheduled ? try? CronExpression(cronText) : nil
   }
 
   public var body: some View {
+    let issues = ConfigurationValidator.inlineIssues(revision: makeRevision(cron: cron))
+    let mountField = snapshot.workload.kind == .appleContainer ? "mounts" : "preopens"
     Form {
       if service.persistenceReadOnly {
         Section("Persistence") {
@@ -220,6 +215,8 @@ public struct WorkloadSettingsView: View {
       Section("Source") {
         TextField("Image or Wasm path / HTTPS URL", text: $sourceText)
           .accessibilityIdentifier("workload-source-edit")
+        ValidationFeedback(
+          issues, field: snapshot.workload.kind == .appleContainer ? "imageReference" : "source")
         if snapshot.workload.kind == .appleContainer {
           TextField("Entrypoint override (comma-separated)", text: $entrypointText)
         }
@@ -230,15 +227,18 @@ public struct WorkloadSettingsView: View {
         if artifactPolicy == .pinned {
           TextField("Pinned digest / SHA-256", text: $pinnedArtifactText)
         }
+        ValidationFeedback(issues, field: "pinnedArtifactID")
         Button("Refresh and pin current artifact") { Task { await refreshAndPin() } }
           .accessibilityIdentifier("refresh-and-pin")
         if snapshot.workload.kind == .wasmtime {
           TextField("Expected SHA-256 (optional)", text: $expectedHashText)
+          ValidationFeedback(issues, field: "expectedSHA256")
           Toggle("Allow insecure TLS", isOn: $allowInsecureTLS)
           if allowInsecureTLS {
             Text("TLS verification disabled for this workload.").foregroundStyle(.orange)
           }
           Toggle("Allow WASI socket access", isOn: $socketPermission)
+          ValidationFeedback(issues, field: "ports", input: .socketPermission)
         }
       }
       Section("Execution") {
@@ -249,15 +249,14 @@ public struct WorkloadSettingsView: View {
         }
         if executionMode == .scheduled {
           TextField("Five-field cron", text: $cronText)
+          ValidationFeedback(issues, field: "schedule")
           Toggle("Schedule enabled", isOn: $scheduleEnabled)
-          if (try? CronExpression(cronText)) == nil {
-            Text("Invalid five-field cron").foregroundStyle(.red)
-          }
         }
       }
       Section("Arguments") {
         ForEach(arguments.indices, id: \.self) { index in
           TextField("Argument \(index + 1)", text: $arguments[index])
+          ValidationFeedback(issues, field: "arguments", input: .argument(index))
         }
         Button("Add argument") { arguments.append("") }
       }
@@ -274,11 +273,16 @@ public struct WorkloadSettingsView: View {
                 environment.removeAll { $0.id == variable.wrappedValue.id }
               }
             }
+            ValidationFeedback(
+              issues, field: "environment", input: .environmentKey, rowID: variable.wrappedValue.id)
             if variable.wrappedValue.isSecret {
               HStack {
                 TextField("Keychain reference", text: variable.reference)
                 SecureField("Secret value (leave blank to keep)", text: variable.secretValue)
               }
+              ValidationFeedback(
+                issues, field: "environment", input: .secretReference,
+                rowID: variable.wrappedValue.id)
             } else {
               TextField("Value", text: variable.plainValue)
             }
@@ -294,9 +298,17 @@ public struct WorkloadSettingsView: View {
       }
       Section(snapshot.workload.kind == .appleContainer ? "Container mounts" : "WASI preopens") {
         ForEach($mounts) { mount in
-          HStack {
-            TextField("Host path", text: mount.host)
-            TextField("Guest path", text: mount.guest)
+          HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading) {
+              TextField("Host path", text: mount.host)
+              ValidationFeedback(
+                issues, field: mountField, input: .hostPath, rowID: mount.wrappedValue.id)
+            }
+            VStack(alignment: .leading) {
+              TextField("Guest path", text: mount.guest)
+              ValidationFeedback(
+                issues, field: mountField, input: .guestPath, rowID: mount.wrappedValue.id)
+            }
             Picker("Access", selection: mount.accessMode) {
               Text("Read-only").tag(AccessMode.readOnly)
               Text("Read-write").tag(AccessMode.readWrite)
@@ -312,9 +324,17 @@ public struct WorkloadSettingsView: View {
       }
       Section("Ports") {
         ForEach($ports) { port in
-          HStack {
-            TextField("Guest port", text: port.guest)
-            TextField("Host port (blank = automatic)", text: port.host)
+          HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading) {
+              TextField("Guest port", text: port.guest)
+              ValidationFeedback(
+                issues, field: "ports", input: .guestPort, rowID: port.wrappedValue.id)
+            }
+            VStack(alignment: .leading) {
+              TextField("Host port (blank = automatic)", text: port.host)
+              ValidationFeedback(
+                issues, field: "ports", input: .hostPort, rowID: port.wrappedValue.id)
+            }
             Button("Remove", role: .destructive) {
               ports.removeAll { $0.id == port.wrappedValue.id }
             }
@@ -337,11 +357,15 @@ public struct WorkloadSettingsView: View {
           switch healthKind {
           case .command:
             TextField("Command (comma-separated argv)", text: $healthCommandText)
+            ValidationFeedback(issues, field: "healthCheck", input: .healthEndpoint)
           case .http:
             TextField("HTTP URL", text: $healthURLText)
+            ValidationFeedback(issues, field: "healthCheck", input: .healthEndpoint)
           case .tcp:
             TextField("TCP host", text: $healthHostText)
+            ValidationFeedback(issues, field: "healthCheck", input: .healthEndpoint)
             TextField("TCP port", text: $healthPortText)
+            ValidationFeedback(issues, field: "healthCheck", input: .healthPort)
           }
           Stepper(
             "Failure threshold: \(healthFailureThreshold)",
@@ -359,6 +383,7 @@ public struct WorkloadSettingsView: View {
             value: $healthGracePeriod,
             in: 0...3_600,
             step: 1)
+          ValidationFeedback(issues, field: "healthCheck")
         }
       }
       Section("Restart") {
@@ -368,10 +393,12 @@ public struct WorkloadSettingsView: View {
           "Stable for: \(stableFor, specifier: "%.0f") s", value: $stableFor, in: 0...86_400,
           step: 1)
         Stepper("Backoff: \(backoff, specifier: "%.0f") s", value: $backoff, in: 0...3_600, step: 1)
+        ValidationFeedback(issues, field: "restartPolicy")
       }
       Section("Retention") {
         Stepper("Max runs: \(retentionMaxRuns)", value: $retentionMaxRuns, in: 0...10_000)
         Stepper("Log days: \(retentionLogDays)", value: $retentionLogDays, in: 0...3_650)
+        ValidationFeedback(issues, field: "retentionPolicy")
       }
       Section("Stop policy") {
         Picker("Signal", selection: $stopSignal) {
@@ -381,23 +408,18 @@ public struct WorkloadSettingsView: View {
         }
         Stepper(
           "Timeout: \(stopTimeout, specifier: "%.0f") s", value: $stopTimeout, in: 0...300, step: 1)
+        ValidationFeedback(issues, field: "stopPolicy")
       }
       Section("Concurrency and tags") {
         Stepper("Max concurrent runs: \(maxConcurrent)", value: $maxConcurrent, in: 1...32)
+        ValidationFeedback(issues, field: "maxConcurrentRuns")
         TextField("Comma-separated tags", text: $tagsText)
           .accessibilityIdentifier("workload-tags")
-      }
-      if !liveIssues.isEmpty {
-        Section("Validation") {
-          ForEach(liveIssues) { issue in
-            Text("\(issue.field): \(issue.message)").foregroundStyle(.red)
-          }
-        }
       }
       if let error { Text(error).foregroundStyle(.red) }
       HStack {
         Button("Save draft") { Task { await save() } }
-          .disabled(!liveIssues.isEmpty)
+          .disabled(!issues.isEmpty)
           .accessibilityIdentifier("save-draft")
         Button("Export configuration") { Task { await onExport() } }
           .accessibilityIdentifier("export-settings")
@@ -418,7 +440,7 @@ public struct WorkloadSettingsView: View {
       self.error = error.localizedDescription
     }
   }
-  private func makeRevision() throws -> WorkloadRevision {
+  private func makeRevision(cron: CronExpression?) -> WorkloadRevision {
     var revision = snapshot.workload.draftRevision
     revision.executionMode = executionMode
     revision.arguments = arguments
@@ -502,8 +524,7 @@ public struct WorkloadSettingsView: View {
     } else {
       revision.healthCheck = nil
     }
-    if executionMode == .scheduled {
-      guard let cron = try? CronExpression(cronText) else { throw DraftBuildError.invalidCron }
+    if let cron {
       revision.schedule = Schedule(
         id: revision.schedule?.id ?? UUID(), cron: cron, enabled: scheduleEnabled)
     } else {
@@ -515,12 +536,11 @@ public struct WorkloadSettingsView: View {
   private func save(notify: Bool = true) async -> Bool {
     error = nil
     do {
-      let revision = try makeRevision()
+      let cron = self.cron
+      if executionMode == .scheduled, cron == nil { return false }
+      let revision = makeRevision(cron: cron)
       let issues = ConfigurationValidator.validate(revision: revision)
-      guard issues.isEmpty else {
-        error = issues.map(\.message).joined(separator: ", ")
-        return false
-      }
+      guard issues.isEmpty else { return false }
       var secretUpdates: [String: String] = [:]
       for variable in environment where variable.isSecret && !variable.secretValue.isEmpty {
         secretUpdates[variable.reference.trimmingCharacters(in: .whitespacesAndNewlines)] =
@@ -537,6 +557,26 @@ public struct WorkloadSettingsView: View {
     } catch let failure {
       error = failure.localizedDescription
       return false
+    }
+  }
+}
+
+struct ValidationFeedback: View {
+  let messages: [String]
+
+  init(
+    _ issues: [ValidationIssue], field: String, input: ValidationIssue.Input? = nil,
+    rowID: UUID? = nil
+  ) {
+    messages = issues.compactMap {
+      $0.field == field && $0.input == input && $0.rowID == rowID ? $0.message : nil
+    }
+  }
+
+  var body: some View {
+    ForEach(messages, id: \.self) { message in
+      Text(message).font(.caption).foregroundStyle(.red).fixedSize(
+        horizontal: false, vertical: true)
     }
   }
 }

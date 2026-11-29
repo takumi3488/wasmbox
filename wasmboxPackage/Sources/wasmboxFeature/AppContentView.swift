@@ -711,7 +711,7 @@ private struct CreateView: View {
   @State private var submissionError: String?
   let create: (String, WorkloadRevision) async -> String?
 
-  private var revision: WorkloadRevision? {
+  private var revision: WorkloadRevision {
     let normalizedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
     let spec: WorkloadSpec =
       kind == .appleContainer
@@ -721,21 +721,16 @@ private struct CreateView: View {
           source: normalizedSource.lowercased().hasPrefix("https://")
             ? .httpsURL(normalizedSource) : .localPath(normalizedSource)))
     var revision = WorkloadRevision(spec: spec, executionMode: mode)
-    if mode == .scheduled {
-      guard let expression = try? CronExpression(cron) else { return nil }
+    if mode == .scheduled, let expression = try? CronExpression(cron) {
       revision.schedule = Schedule(cron: expression)
     }
     return revision
   }
 
-  private var issues: [ValidationIssue] {
-    guard let revision else {
-      return [.init(field: "schedule", message: "Invalid five-field cron")]
-    }
-    return ConfigurationValidator.validate(revision: revision)
-  }
-
   var body: some View {
+    let revision = self.revision
+    let issues = ConfigurationValidator.inlineIssues(revision: revision)
+
     VStack(spacing: 0) {
       Form {
         Section("Workload") {
@@ -749,6 +744,7 @@ private struct CreateView: View {
           }.accessibilityIdentifier("workload-kind")
           TextField(kind == .appleContainer ? "OCI image" : "Wasm path or HTTPS URL", text: $source)
             .accessibilityIdentifier("workload-source")
+          ValidationFeedback(issues, field: kind == .appleContainer ? "imageReference" : "source")
           Picker("Execution mode", selection: $mode) {
             Text("Once").tag(ExecutionMode.once)
             Text("Scheduled").tag(ExecutionMode.scheduled)
@@ -756,13 +752,7 @@ private struct CreateView: View {
           }.accessibilityIdentifier("execution-mode")
           if mode == .scheduled {
             TextField("Five-field cron", text: $cron).accessibilityIdentifier("create-cron")
-          }
-        }
-        if !issues.isEmpty {
-          Section("Validation") {
-            ForEach(issues) { issue in
-              Text("\(issue.field): \(issue.message)").foregroundStyle(.red)
-            }
+            ValidationFeedback(issues, field: "schedule")
           }
         }
         if let submissionError { Text(submissionError).foregroundStyle(.red) }
@@ -772,7 +762,6 @@ private struct CreateView: View {
         Spacer()
         Button("Cancel") { dismiss() }
         Button("Create") {
-          guard let revision else { return }
           Task {
             if let failure = await create(name, revision) {
               submissionError = failure
