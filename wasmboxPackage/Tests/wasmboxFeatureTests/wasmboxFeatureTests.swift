@@ -294,6 +294,31 @@ struct WasmboxFeatureTests {
     #expect(try await logs.search(runID: runID, query: "••••", mode: .stdout) == ["••••"])
   }
 
+  @Test func logStoreTailKeepsBlankLinesAndUnterminatedLastLine() async throws {
+    let logs = FileLogStore(
+      rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    let runID = UUID()
+    try await logs.append(runID: runID, channel: .stdout, text: "a\n\nb\npartial", secrets: [])
+
+    #expect(try await logs.read(runID: runID, mode: .stdout, lastLines: 3) == "\nb\npartial")
+    #expect(try await logs.lineCount(runID: runID, mode: .stdout) == 4)
+  }
+
+  @Test func logStoreTailsLargeFileAcrossReadChunks() async throws {
+    let logs = FileLogStore(
+      rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    let runID = UUID()
+    // ~290 KB: the requested tail spans several 64 KB backward reads.
+    let lines = (0..<20_000).map { "line \($0) " + String(repeating: "x", count: 4) }
+    try await logs.append(
+      runID: runID, channel: .stderr, text: lines.joined(separator: "\n") + "\n", secrets: [])
+
+    let tail = try await logs.read(runID: runID, mode: .stderr, lastLines: 12_000)
+    #expect(tail == lines.suffix(12_000).joined(separator: "\n"))
+    #expect(try await logs.lineCount(runID: runID, mode: .merged) == 20_000)
+    #expect(try await logs.read(runID: runID, mode: .stdout, lastLines: 10).isEmpty)
+  }
+
   @Test func exportContainsReferencesButNotSecretValues() throws {
     let workload = Workload(
       name: "secret-workload",

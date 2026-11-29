@@ -128,19 +128,11 @@ public enum LogViewMode: String, CaseIterable, Sendable {
   case merged
 }
 
-public struct LogChunk: Hashable, Sendable {
-  public let channel: LogChannel
-  public let text: String
-
-  public init(channel: LogChannel, text: String) {
-    self.channel = channel
-    self.text = text
-  }
-}
-
 public protocol LogStore: Sendable {
   func append(runID: UUID, channel: LogChannel, text: String, secrets: [String]) async throws
   func read(runID: UUID, mode: LogViewMode, lastLines: Int) async throws -> String
+  /// Number of lines in the stream, counting an unterminated last line.
+  func lineCount(runID: UUID, mode: LogViewMode) async throws -> Int
   func search(runID: UUID, query: String, mode: LogViewMode) async throws -> [String]
   func remove(runID: UUID) async throws
   func retain(runIDs: Set<UUID>) async throws
@@ -191,21 +183,51 @@ public actor FileLogStore: LogStore {
     try handle.write(contentsOf: Data(Self.mask(prior + text, secrets: secrets).utf8))
   }
 
+  /// The last `lastLines` lines, read backwards from the end of the file so large logs stay cheap.
   public func read(runID: UUID, mode: LogViewMode, lastLines: Int = 1_000) async throws -> String {
-    let chunks = try load(runID: runID, mode: mode)
-    let merged = chunks.map(\.text).joined()
-    guard lastLines > 0 else { return "" }
-    let lines = merged.split(separator: "\n", omittingEmptySubsequences: true)
+    guard lastLines > 0, let handle = try? FileHandle(forReadingFrom: url(runID: runID, mode: mode))
+    else { return "" }
+    defer { try? handle.close() }
+    var offset = try handle.seekToEnd()
+    var tail = Data()
+    var newlines = 0
+    // lastLines + 1 newlines guarantee the first kept line is complete, with or without a final "\n".
+    while offset > 0 && newlines <= lastLines {
+      let size = min(UInt64(Self.readChunkSize), offset)
+      offset -= size
+      try handle.seek(toOffset: offset)
+      let chunk = try handle.read(upToCount: Int(size)) ?? Data()
+      newlines += chunk.reduce(0) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
+      tail = chunk + tail
+    }
+    var lines = String(decoding: tail, as: UTF8.self)
+      .split(separator: "\n", omittingEmptySubsequences: false)
+    if lines.last?.isEmpty == true { lines.removeLast() }
     return lines.suffix(lastLines).joined(separator: "\n")
   }
 
-  public func search(runID: UUID, query: String, mode: LogViewMode) async throws -> [String] {
-    let chunks = try load(runID: runID, mode: mode)
-    return chunks.flatMap {
-      $0.text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-    }.filter {
-      query.isEmpty || $0.localizedCaseInsensitiveContains(query)
+  public func lineCount(runID: UUID, mode: LogViewMode) async throws -> Int {
+    guard let handle = try? FileHandle(forReadingFrom: url(runID: runID, mode: mode)) else {
+      return 0
     }
+    defer { try? handle.close() }
+    var count = 0
+    var last: UInt8?
+    while let chunk = try handle.read(upToCount: Self.readChunkSize), !chunk.isEmpty {
+      count += chunk.reduce(0) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
+      last = chunk.last
+    }
+    return count + (last == nil || last == UInt8(ascii: "\n") ? 0 : 1)
+  }
+
+  public func search(runID: UUID, query: String, mode: LogViewMode) async throws -> [String] {
+    guard let data = fileManager.contents(atPath: url(runID: runID, mode: mode).path) else {
+      return []
+    }
+    return String(decoding: data, as: UTF8.self)
+      .split(separator: "\n", omittingEmptySubsequences: true)
+      .filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
+      .map(String.init)
   }
 
   public func remove(runID: UUID) async throws {
@@ -231,28 +253,11 @@ public actor FileLogStore: LogStore {
     }
   }
 
-  private func load(runID: UUID, mode: LogViewMode) throws -> [LogChunk] {
-    switch mode {
-    case .stdout: return [try chunk(runID: runID, channel: .stdout)]
-    case .stderr: return [try chunk(runID: runID, channel: .stderr)]
-    case .merged:
-      let merged = try chunk(runID: runID, fileName: "merged.log", channel: .stdout)
-      return merged.text.isEmpty
-        ? [try chunk(runID: runID, channel: .stdout), try chunk(runID: runID, channel: .stderr)]
-        : [merged]
-    }
-  }
+  private static let readChunkSize = 64 * 1_024
 
-  private func chunk(runID: UUID, channel: LogChannel) throws -> LogChunk {
-    try chunk(runID: runID, fileName: "\(channel.rawValue).log", channel: channel)
-  }
-
-  private func chunk(runID: UUID, fileName: String, channel: LogChannel) throws -> LogChunk {
-    let url = rootURL.appendingPathComponent(runID.uuidString).appendingPathComponent(fileName)
-    guard let data = fileManager.contents(atPath: url.path) else {
-      return LogChunk(channel: channel, text: "")
-    }
-    return LogChunk(channel: channel, text: String(data: data, encoding: .utf8) ?? "")
+  private func url(runID: UUID, mode: LogViewMode) -> URL {
+    rootURL.appendingPathComponent(runID.uuidString)
+      .appendingPathComponent(mode == .merged ? "merged.log" : "\(mode.rawValue).log")
   }
 }
 

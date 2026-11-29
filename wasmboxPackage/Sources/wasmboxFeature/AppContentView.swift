@@ -993,6 +993,7 @@ private struct RunDetailView: View {
 }
 
 private struct LogScrollPosition: Equatable {
+  let offset: CGFloat
   let atTop: Bool
   let atBottom: Bool
 }
@@ -1005,32 +1006,39 @@ private struct LogsView: View {
   @State private var query = ""
   @State private var text = ""
   @State private var follow = true
+  /// Set by scrolling up, cleared by returning to the tail (SPEC §13.3).
+  @State private var paused = false
+  @State private var shownLineCount = 0
   @State private var newLineCount = 0
-  @State private var observedText = ""
   @State private var lineLimit = 1_000
+  private var following: Bool { follow && !paused }
+
   var body: some View {
-    VStack {
-      HStack {
-        Picker("Stream", selection: $mode) {
-          Text("Merged").tag(LogViewMode.merged)
-          Text("stdout").tag(LogViewMode.stdout)
-          Text("stderr").tag(LogViewMode.stderr)
-        }.pickerStyle(.segmented)
-        TextField("Search", text: $query)
-        Toggle("Follow", isOn: $follow)
-          .toggleStyle(.checkbox)
-          .accessibilityIdentifier("log-follow")
-        Button("Reload") { Task { await load(force: true) } }
-        if newLineCount > 0 {
-          Text("\(newLineCount) new lines").font(.caption).foregroundStyle(.secondary)
-          Button("Back to tail") {
-            follow = true
-            newLineCount = 0
-            Task { await load(force: true) }
+    ScrollViewReader { proxy in
+      VStack {
+        HStack {
+          Picker("Stream", selection: $mode) {
+            Text("Merged").tag(LogViewMode.merged)
+            Text("stdout").tag(LogViewMode.stdout)
+            Text("stderr").tag(LogViewMode.stderr)
+          }.pickerStyle(.segmented)
+          TextField("Search", text: $query)
+          Toggle("Follow", isOn: $follow)
+            .toggleStyle(.checkbox)
+            .accessibilityIdentifier("log-follow")
+          Button("Reload") { Task { await load(force: true) } }
+          if newLineCount > 0 {
+            Text("\(newLineCount) new lines").font(.caption).foregroundStyle(.secondary)
+            Button("Back to tail") {
+              follow = true
+              paused = false
+              Task {
+                await load(force: true)
+                proxy.scrollTo("log-tail", anchor: .bottom)
+              }
+            }
           }
-        }
-      }.padding(.horizontal)
-      ScrollViewReader { proxy in
+        }.padding(.horizontal)
         ScrollView {
           Text(text.isEmpty ? "No log output" : text)
             .font(.system(.body, design: .monospaced))
@@ -1041,64 +1049,72 @@ private struct LogsView: View {
         }
         .onScrollGeometryChange(for: LogScrollPosition.self) { geometry in
           LogScrollPosition(
+            offset: geometry.contentOffset.y,
             atTop: geometry.contentOffset.y <= 8,
             atBottom: geometry.contentOffset.y + geometry.containerSize.height
               >= geometry.contentSize.height - 8)
-        } action: { _, position in
-          if !position.atBottom { follow = false }
-          if position.atTop && text.split(separator: "\n").count >= lineLimit {
+        } action: { old, new in
+          // Only an upward scroll pauses; growing content alone must not.
+          if new.offset < old.offset - 1, !new.atBottom { paused = true }
+          if new.atBottom, paused {
+            paused = false
+            Task { await load(force: true) }
+          }
+          if new.atTop && text.split(separator: "\n").count >= lineLimit {
             lineLimit += 1_000
             Task { await load(force: true) }
           }
         }
         .onAppear { proxy.scrollTo("log-tail", anchor: .bottom) }
         .onChange(of: text) { _, _ in
-          if follow { proxy.scrollTo("log-tail", anchor: .bottom) }
+          if following { proxy.scrollTo("log-tail", anchor: .bottom) }
         }
-      }.accessibilityIdentifier("log-viewer")
+        .accessibilityIdentifier("log-viewer")
+      }
     }
-    .task(id: follow) {
+    .task {
       while !Task.isCancelled {
         await load()
         try? await Task.sleep(for: .seconds(2))
       }
+    }
+    .onChange(of: follow) { _, enabled in
+      guard enabled else { return }
+      paused = false
+      Task { await load(force: true) }
     }
     .onChange(of: mode) { _, _ in Task { await load(force: true) } }
     .onChange(of: query) { _, _ in Task { await load(force: true) } }
     .onChange(of: selectedRunID) { _, _ in
       lineLimit = 1_000
       text = ""
-      observedText = ""
+      shownLineCount = 0
       newLineCount = 0
       follow = true
+      paused = false
       Task { await load(force: true) }
     }
   }
+
   private func load(force: Bool = false) async {
     let runs = (try? await model.service.runs(workloadID: snapshot.workload.id)) ?? []
     guard let run = runs.first(where: { $0.id == selectedRunID }) ?? runs.first else {
       return
     }
-    let updated: String
-    if query.isEmpty {
-      updated =
-        (try? await model.service.logs.read(runID: run.id, mode: mode, lastLines: lineLimit)) ?? ""
-    } else {
-      updated =
-        ((try? await model.service.logs.search(runID: run.id, query: query, mode: mode)) ?? [])
-        .joined(separator: "\n")
-    }
-    if observedText.isEmpty && !text.isEmpty { observedText = text }
-    let previousObserved = observedText
-    observedText = updated
-    guard force || text.isEmpty || follow else {
-      guard updated != previousObserved else { return }
-      let oldCount = previousObserved.split(separator: "\n", omittingEmptySubsequences: true).count
-      let newCount = updated.split(separator: "\n", omittingEmptySubsequences: true).count
-      newLineCount += max(1, newCount - oldCount)
+    let logs = model.service.logs
+    let total = (try? await logs.lineCount(runID: run.id, mode: mode)) ?? 0
+    guard force || text.isEmpty || following else {
+      newLineCount = max(0, total - shownLineCount)
       return
     }
-    text = updated
+    if query.isEmpty {
+      text = (try? await logs.read(runID: run.id, mode: mode, lastLines: lineLimit)) ?? ""
+    } else {
+      text =
+        ((try? await logs.search(runID: run.id, query: query, mode: mode)) ?? [])
+        .joined(separator: "\n")
+    }
+    shownLineCount = total
     newLineCount = 0
   }
 }
