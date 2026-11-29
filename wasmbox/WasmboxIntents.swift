@@ -19,7 +19,7 @@ private actor WasmboxIntentBridge {
     } else if let store = try? SQLiteStore() {
       service = WorkloadService(
         store: store, runtime: wasmRuntime, containerRuntime: containerRuntime,
-        wasmRuntime: wasmRuntime, secretStore: KeychainSecretStore())
+        wasmRuntime: wasmRuntime, secretStore: KeychainSecretStore(), logs: FileLogStore())
     } else {
       service = WorkloadService(
         runtime: wasmRuntime, containerRuntime: containerRuntime, wasmRuntime: wasmRuntime,
